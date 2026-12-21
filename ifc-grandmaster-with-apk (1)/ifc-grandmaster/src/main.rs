@@ -1,3 +1,4 @@
+
 mod deflate_codec;
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ const FLAG_TEXT_FOLD: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const FLAG_ZLIB_UNWRAP: u8 = 3;
 const FLAG_RAW_CM: u8 = 4;
+const FLAG_DICT_CM: u8 = 5;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -40,16 +42,18 @@ const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
 // Context Mixing Constants (Strictly Bounded Memory)
 const NUM_ORDERS: usize = 12; // 8 byte orders + sparse1 + sparse2 + word hash + run context
-const ORDER_SLOTS: usize = 16_384; // 12 models * 16,384 slots * 8 bytes = 1.5 MB per worker
-const ORDER_MASK: usize = ORDER_SLOTS - 1;
+const STD_ORDER_SLOTS: usize = 16_384; // Standard mobile: 1.5 MB/worker
+const ULTRA_ORDER_SLOTS: usize = 262_144; // Ultra mode: 24 MB/worker (16x fewer collisions)
 const PROB_SCALE: u128 = 4096;
 const PROB_BITS: u32 = 12;
 
-// Match Model Constants (Fixed 64K Ring Buffer)
-const MATCH_WIN: usize = 65_536;
-const MATCH_MASK: usize = MATCH_WIN - 1;
+// Match Model Constants (Runtime sized for Standard vs Ultra)
+const STD_MATCH_WIN: usize = 262_144; // 256 KB ring buffer
+const ULTRA_MATCH_WIN: usize = 4 * 1024 * 1024; // 4 MB ring buffer (16x longer range)
 const MAX_MATCH_LEN: usize = 128;
-const MAX_CHAIN_STEPS: usize = 8;
+const STD_CHAIN_STEPS: usize = 16;
+const ULTRA_CHAIN_STEPS: usize = 32;
+const ULTRA_MODE_BIT: u8 = 0x80;
 
 // 64-Bit Arithmetic Coder Constants
 const HALF: u64 = 1u64 << 63;
@@ -282,6 +286,216 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+
+// ============================================================================
+// DYNAMIC WORD/PHRASE DICTIONARY PRE-PROCESSOR (Top-128 Adaptive Tokens)
+// ============================================================================
+
+const DYN_DICT_TIER1: usize = 127; // codes [0x1B, 1..=127]
+const DYN_DICT_TIER2: usize = 2048; // codes [0x1B, 128..=135, 0..=255]
+const DYN_DICT_MAX_TOKENS: usize = DYN_DICT_TIER1 + DYN_DICT_TIER2;
+
+fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
+    use std::collections::HashMap;
+    let mut freq: HashMap<&[u8], u32> = HashMap::new();
+    let sample_len = input.len().min(512 * 1024);
+    let sample = &input[..sample_len];
+    let mut i = 0usize;
+
+    // Extract alphanumeric words and short markup runs (4..=16 bytes)
+    while i + 4 <= sample.len() {
+        let b = sample[i];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/' {
+            let start = i;
+            i += 1;
+            while i < sample.len() && i - start < 24 {
+                let c = sample[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'>' || c == b'=' || c == b':' || c == b'-' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let len = i - start;
+            if len >= 4 && len <= 24 {
+                let tok = &sample[start..i];
+                if freq.len() < 65_536 || freq.contains_key(tok) {
+                    *freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // Rank by net byte savings: count * (len - 2) - (len + 1)
+    let mut scored: Vec<(isize, &[u8])> = freq
+        .into_iter()
+        .filter_map(|(tok, cnt)| {
+            let gain = (cnt as isize) * ((tok.len() as isize) - 3) - ((tok.len() as isize) + 1);
+            if cnt >= 4 && gain > 8 {
+                Some((gain, tok))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
+    scored.truncate(DYN_DICT_MAX_TOKENS);
+    // Match longest tokens first during encoding
+    scored.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
+    scored.into_iter().map(|(_, t)| t.to_vec()).collect()
+}
+
+fn dyn_dict_encode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 2048 {
+        return None;
+    }
+    let dict = build_dynamic_dict(input);
+    if dict.len() < 4 {
+        return None;
+    }
+
+    // First-byte fast lookup table
+    let mut by_first: Vec<Vec<usize>> = vec![Vec::new(); 256];
+    for (idx, tok) in dict.iter().enumerate() {
+        by_first[tok[0] as usize].push(idx);
+    }
+
+    let mut body = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    let n = input.len();
+    while i < n {
+        let b = input[i];
+        if b == ESCAPE_BYTE {
+            body.push(ESCAPE_BYTE);
+            body.push(0);
+            i += 1;
+            continue;
+        }
+        let mut matched = false;
+        let candidates = &by_first[b as usize];
+        if !candidates.is_empty() {
+            let rem = &input[i..];
+            for &idx in candidates {
+                let tok = &dict[idx];
+                if rem.len() >= tok.len() && rem.starts_with(tok) {
+                    body.push(ESCAPE_BYTE);
+                    if idx < DYN_DICT_TIER1 {
+                        body.push((idx + 1) as u8);
+                    } else {
+                        let t2 = idx - DYN_DICT_TIER1;
+                        body.push((128 + (t2 >> 8)) as u8);
+                        body.push((t2 & 0xFF) as u8);
+                    }
+                    i += tok.len();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            body.push(b);
+            i += 1;
+        }
+    }
+
+    // Serialize header: [count: u16 LE] [len: u8, bytes...]... [body_len: u32 LE] [body...]
+    let mut out = Vec::with_capacity(2 + dict.len() * 10 + 4 + body.len());
+    out.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+    for tok in &dict {
+        out.push(tok.len() as u8);
+        out.extend_from_slice(tok);
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+
+    if out.len() + 32 < input.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if data.len() < 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty DICT_CM payload"));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let mut off = 2usize;
+    let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off >= data.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM header"));
+        }
+        let len = data[off] as usize;
+        off += 1;
+        if off + len > data.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM token"));
+        }
+        dict.push(&data[off..off + len]);
+        off += len;
+    }
+    if off + 4 > data.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM body length"));
+    }
+    let body_len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+    off += 4;
+    if off + body_len > data.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM body"));
+    }
+    let body = &data[off..off + body_len];
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == ESCAPE_BYTE {
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM escape"));
+            }
+            let code = body[i];
+            if code == 0 {
+                out.push(ESCAPE_BYTE);
+                i += 1;
+            } else if code < 128 {
+                let idx = (code - 1) as usize;
+                if idx >= dict.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid DICT_CM tier-1 token index"));
+                }
+                out.extend_from_slice(dict[idx]);
+                i += 1;
+            } else {
+                let hi = (code - 128) as usize;
+                i += 1;
+                if i >= body.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM tier-2 escape"));
+                }
+                let lo = body[i] as usize;
+                let idx = DYN_DICT_TIER1 + (hi << 8) + lo;
+                if idx >= dict.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid DICT_CM tier-2 token index"));
+                }
+                out.extend_from_slice(dict[idx]);
+                i += 1;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("DICT_CM length mismatch: expected {}, got {}", expected_len, out.len()),
+        ));
+    }
+    Ok(out)
+}
+
 fn delta_encode(input: &[u8]) -> Vec<u8> {
     if input.is_empty() {
         return Vec::new();
@@ -410,7 +624,8 @@ fn build_stretch_table(squash: &[u16; 4096]) -> Box<[i16; 4096]> {
 }
 
 struct ContextModel {
-    tables: Box<[[CtxSlot; ORDER_SLOTS]; NUM_ORDERS]>,
+    tables: Vec<Vec<CtxSlot>>,
+    order_mask: usize,
     weights: [i32; NUM_ORDERS],
     sse: Box<[SseSlot; SSE_SIZE]>,
     squash: Box<[u16; 4096]>,
@@ -418,7 +633,8 @@ struct ContextModel {
 }
 
 impl ContextModel {
-    fn new() -> Self {
+    fn new(ultra: bool) -> Self {
+        let slots = if ultra { ULTRA_ORDER_SLOTS } else { STD_ORDER_SLOTS };
         let squash = build_squash_table();
         let stretch = build_stretch_table(&squash);
         let mut sse = Box::new([SseSlot { p: 2048, count: 0 }; SSE_SIZE]);
@@ -429,7 +645,8 @@ impl ContextModel {
             }
         }
         Self {
-            tables: Box::new([[CtxSlot::default(); ORDER_SLOTS]; NUM_ORDERS]),
+            tables: (0..NUM_ORDERS).map(|_| vec![CtxSlot::default(); slots]).collect(),
+            order_mask: slots - 1,
             weights: INITIAL_WEIGHTS,
             sse,
             squash,
@@ -491,7 +708,7 @@ impl ContextModel {
 
         for order in 0..NUM_ORDERS {
             let mixed = hashes[order].wrapping_mul(0x9E37_79B9) ^ bit_ctx.wrapping_mul(0x85EB_CA6B);
-            let idx = (mixed as usize) & ORDER_MASK;
+            let idx = (mixed as usize) & self.order_mask;
             let tag = mixed ^ (order as u32).wrapping_mul(0xC2B2_AE35);
             indices[order] = idx;
             tags[order] = tag;
@@ -583,16 +800,24 @@ impl ContextModel {
 struct MatchModel {
     head: Vec<i32>,
     chain: Vec<i32>,
+    win: usize,
+    mask: usize,
+    max_steps: usize,
     match_pos: Option<usize>,
     match_len: usize,
     active_byte: u8,
 }
 
 impl MatchModel {
-    fn new() -> Self {
+    fn new(ultra: bool) -> Self {
+        let win = if ultra { ULTRA_MATCH_WIN } else { STD_MATCH_WIN };
+        let max_steps = if ultra { ULTRA_CHAIN_STEPS } else { STD_CHAIN_STEPS };
         Self {
-            head: vec![-1; MATCH_WIN],
-            chain: vec![-1; MATCH_WIN],
+            head: vec![-1; win],
+            chain: vec![-1; win],
+            win,
+            mask: win - 1,
+            max_steps,
             match_pos: None,
             match_len: 0,
             active_byte: 0,
@@ -608,9 +833,9 @@ impl MatchModel {
     }
 
     #[inline]
-    fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
+    fn hash3(&self, b0: u8, b1: u8, b2: u8) -> usize {
         let h = ((b0 as usize) << 16) ^ ((b1 as usize) << 8) ^ (b2 as usize);
-        (h.wrapping_mul(0x1E35_A7BD)) & MATCH_MASK
+        (h.wrapping_mul(0x1E35_A7BD)) & self.mask
     }
 
     #[inline]
@@ -629,14 +854,14 @@ impl MatchModel {
             }
         }
         // Search 64K hash chain for best backward match
-        let h = Self::hash3(buf[pos - 3], buf[pos - 2], buf[pos - 1]);
+        let h = self.hash3(buf[pos - 3], buf[pos - 2], buf[pos - 1]);
         let mut cand = self.head[h];
         let mut best_pos: Option<usize> = None;
         let mut best_len = 0usize;
         let mut steps = 0usize;
-        while cand >= 0 && steps < MAX_CHAIN_STEPS {
+        while cand >= 0 && steps < self.max_steps {
             let cp = cand as usize;
-            if cp >= pos || pos - cp >= MATCH_WIN {
+            if cp >= pos || pos - cp >= self.win {
                 break;
             }
             if cp + 1 < pos {
@@ -653,7 +878,7 @@ impl MatchModel {
                     }
                 }
             }
-            cand = self.chain[cp & MATCH_MASK];
+            cand = self.chain[cp & self.mask];
             steps += 1;
         }
         if let Some(bp) = best_pos {
@@ -704,8 +929,8 @@ impl MatchModel {
             self.match_pos = Some(mp + 1);
         }
         if pos >= 2 {
-            let h = Self::hash3(buf[pos - 2], buf[pos - 1], buf[pos]);
-            self.chain[pos & MATCH_MASK] = self.head[h];
+            let h = self.hash3(buf[pos - 2], buf[pos - 1], buf[pos]);
+            self.chain[pos & self.mask] = self.head[h];
             self.head[h] = pos as i32;
         }
     }
@@ -1007,7 +1232,7 @@ fn entropy_decode_bytes(
     out
 }
 
-fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel) -> CompressedChunk {
+fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel, ultra: bool) -> CompressedChunk {
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
@@ -1049,7 +1274,7 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
     // Fast 32 KB trial probe for borderline high-entropy chunks (e.g., scanned JPEG PDFs
     // mixed with small PDF headers): keeps ~100 MB/s speed while preserving full v2.0 ratio
     // on genuinely compressible files.
-    if ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
+    if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
         let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
         let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
         let sample_coded = entropy_encode_bytes(sample, model, matcher);
@@ -1063,13 +1288,14 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         }
     }
 
-    // Choose adaptive pre-processor transform
+    // Choose adaptive pre-processor transform (pick best of Dynamic Dict vs TextFold on text)
     let (flags, transformed) = if is_text_like(raw) {
         let folded = text_fold_encode(raw);
-        if folded.len() < raw.len() {
-            (FLAG_TEXT_FOLD, folded)
-        } else {
-            (FLAG_RAW_CM, raw.to_vec())
+        let dyn_opt = dyn_dict_encode(raw);
+        match dyn_opt {
+            Some(d) if d.len() < folded.len() && d.len() < raw.len() => (FLAG_DICT_CM, d),
+            _ if folded.len() < raw.len() => (FLAG_TEXT_FOLD, folded),
+            _ => (FLAG_RAW_CM, raw.to_vec()),
         }
     } else {
         let delta = delta_encode(raw);
@@ -1082,7 +1308,7 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
     };
 
     // Compress transformed stream; store raw if arithmetic coder doesn't beat original size
-    let coded = if flags == FLAG_TEXT_FOLD {
+    let coded = if flags == FLAG_TEXT_FOLD || flags == FLAG_DICT_CM {
         // Prefix transformed length (u32 LE) so decoder knows exact folded stream size
         let mut p = Vec::with_capacity(4 + transformed.len() / 2 + 64);
         p.extend_from_slice(&(transformed.len() as u32).to_le_bytes());
@@ -1152,6 +1378,22 @@ fn decompress_chunk(
             delta_decode(&delta)
         }
         FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
+        FLAG_DICT_CM => {
+            if payload.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated DICT_CM chunk header",
+                ));
+            }
+            let d_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let dict_stream = entropy_decode_bytes(&payload[4..], d_len, model, matcher);
+            dyn_dict_decode(&dict_stream, orig_len).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupted archive (CRC32 integrity failed in DICT_CM): {}", e),
+                )
+            })?
+        }
         FLAG_ZLIB_UNWRAP => {
             if payload.len() < 4 {
                 return Err(io::Error::new(
@@ -1435,7 +1677,7 @@ fn detect_threads(override_threads: Option<usize>) -> usize {
         .max(1)
 }
 
-fn compress_path(input: &Path, output: &Path, threads: usize) -> io::Result<(u64, u64, u8, usize)> {
+fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io::Result<(u64, u64, u8, usize)> {
     let meta = fs::metadata(input)?;
     let (mode, dir_items, expected_total) = if meta.is_dir() {
         let mut items = Vec::new();
@@ -1451,7 +1693,8 @@ fn compress_path(input: &Path, output: &Path, threads: usize) -> io::Result<(u64
 
     // Write Global Header: [Magic 4B] [ArchiveMode 1B] [OriginalTotalBytes 8B]
     out_file.write_all(MAGIC)?;
-    out_file.write_all(&[mode])?;
+    let header_mode = mode | if ultra { ULTRA_MODE_BIT } else { 0 };
+    out_file.write_all(&[header_mode])?;
     out_file.write_all(&expected_total.to_le_bytes())?;
     let mut comp_total: u64 = 4 + 1 + 8;
 
@@ -1466,8 +1709,8 @@ fn compress_path(input: &Path, output: &Path, threads: usize) -> io::Result<(u64
         let rx = Arc::clone(&shared_rx);
         let tx = res_tx.clone();
         handles.push(thread::spawn(move || {
-            let mut model = ContextModel::new();
-            let mut matcher = MatchModel::new();
+            let mut model = ContextModel::new(ultra);
+            let mut matcher = MatchModel::new(ultra);
             loop {
                 let item = {
                     let guard = rx.lock().expect("job channel mutex poisoned");
@@ -1475,7 +1718,7 @@ fn compress_path(input: &Path, output: &Path, threads: usize) -> io::Result<(u64
                 };
                 match item {
                     Ok((seq, raw)) => {
-                        let comp = compress_chunk(&raw, &mut model, &mut matcher);
+                        let comp = compress_chunk(&raw, &mut model, &mut matcher, ultra);
                         if tx.send((seq, comp)).is_err() {
                             break;
                         }
@@ -1540,7 +1783,7 @@ fn compress_path(input: &Path, output: &Path, threads: usize) -> io::Result<(u64
     Ok((actual_orig_bytes, comp_total, mode, chunk_count))
 }
 
-fn read_archive_header<R: Read>(reader: &mut R) -> io::Result<(u8, u64)> {
+fn read_archive_header<R: Read>(reader: &mut R) -> io::Result<(u8, bool, u64)> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -1551,9 +1794,11 @@ fn read_archive_header<R: Read>(reader: &mut R) -> io::Result<(u8, u64)> {
     }
     let mut mode_b = [0u8; 1];
     reader.read_exact(&mut mode_b)?;
+    let ultra = (mode_b[0] & ULTRA_MODE_BIT) != 0;
+    let mode = mode_b[0] & !ULTRA_MODE_BIT;
     let mut total_b = [0u8; 8];
     reader.read_exact(&mut total_b)?;
-    Ok((mode_b[0], u64::from_le_bytes(total_b)))
+    Ok((mode, ultra, u64::from_le_bytes(total_b)))
 }
 
 struct ChunkStreamDecoder<'a, R: Read> {
@@ -1567,11 +1812,11 @@ struct ChunkStreamDecoder<'a, R: Read> {
 }
 
 impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
-    fn new(reader: &'a mut R) -> Self {
+    fn new(reader: &'a mut R, ultra: bool) -> Self {
         Self {
             reader,
-            model: ContextModel::new(),
-            matcher: MatchModel::new(),
+            model: ContextModel::new(ultra),
+            matcher: MatchModel::new(ultra),
             cur_buf: Vec::new(),
             cur_pos: 0,
             done: false,
@@ -1687,8 +1932,8 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
 
 fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total) = read_archive_header(&mut reader)?;
-    let mut stream = ChunkStreamDecoder::new(&mut reader);
+    let (mode, ultra, expected_total) = read_archive_header(&mut reader)?;
+    let mut stream = ChunkStreamDecoder::new(&mut reader, ultra);
     let mut extracted_files = 0usize;
 
     match mode {
@@ -1771,8 +2016,8 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
 
 fn list_archive(input: &Path) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total) = read_archive_header(&mut reader)?;
-    let mut stream = ChunkStreamDecoder::new(&mut reader);
+    let (mode, ultra, expected_total) = read_archive_header(&mut reader)?;
+    let mut stream = ChunkStreamDecoder::new(&mut reader, ultra);
     let comp_size = fs::metadata(input)?.len();
 
     println!(
@@ -1904,7 +2149,7 @@ fn verify_dirs_equal(a: &Path, b: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn benchmark_path(input: &Path, threads: usize) -> io::Result<()> {
+fn benchmark_path(input: &Path, threads: usize, ultra: bool) -> io::Result<()> {
     let pid = std::process::id();
     let tmp_dir = env::temp_dir().join(format!("ifc_bench_{}", pid));
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -1913,7 +2158,7 @@ fn benchmark_path(input: &Path, threads: usize) -> io::Result<()> {
     let restore = tmp_dir.join("restore");
 
     let t0 = Instant::now();
-    let (orig_bytes, comp_bytes, mode, chunks) = compress_path(input, &archive, threads)?;
+    let (orig_bytes, comp_bytes, mode, chunks) = compress_path(input, &archive, threads, ultra)?;
     let c_secs = t0.elapsed().as_secs_f64().max(1e-6);
 
     let t1 = Instant::now();
@@ -1953,6 +2198,7 @@ fn benchmark_path(input: &Path, threads: usize) -> io::Result<()> {
     };
 
     println!("IFC9 Benchmark PASSED (bit-exact verified)");
+    println!("  Mode           : {}", if ultra { "ULTRA (256K ctx, 4MB match, 2-tier dict)" } else { "STANDARD (mobile <65MB RAM)" });
     println!("  Threads        : {}", threads);
     println!("  Chunks         : {}", chunks);
     println!("  Original Size  : {} bytes ({:.3} MB)", orig_bytes, mb);
@@ -1967,10 +2213,10 @@ fn print_usage() {
     eprintln!("ifc-grandmaster (IFC9) — Zero-Dependency Multi-Threaded Compression & Archiving Engine");
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  ifc c <input_file_or_folder> <output.ifc> [--threads N]");
+    eprintln!("  ifc c <input_file_or_folder> <output.ifc> [--threads N] [--ultra]");
     eprintln!("  ifc d <input.ifc> <output_file_or_folder>");
     eprintln!("  ifc l <input.ifc>");
-    eprintln!("  ifc b <input_file_or_folder> [--threads N]");
+    eprintln!("  ifc b <input_file_or_folder> [--threads N] [--ultra]");
 }
 
 fn parse_threads_flag(args: &[String]) -> io::Result<Option<usize>> {
@@ -2014,10 +2260,11 @@ fn run() -> io::Result<()> {
                 ));
             }
             let threads = detect_threads(parse_threads_flag(&args[4..])?);
+            let ultra = args[4..].iter().any(|a| a == "--ultra");
             let input = Path::new(&args[2]);
             let output = Path::new(&args[3]);
             let start = Instant::now();
-            let (orig, comp, mode, chunks) = compress_path(input, output, threads)?;
+            let (orig, comp, mode, chunks) = compress_path(input, output, threads, ultra)?;
             let elapsed = start.elapsed().as_secs_f64().max(1e-6);
             let ratio = if orig > 0 {
                 (comp as f64) * 100.0 / (orig as f64)
@@ -2065,7 +2312,8 @@ fn run() -> io::Result<()> {
         "l" => list_archive(Path::new(&args[2])),
         "b" => {
             let threads = detect_threads(parse_threads_flag(&args[3..])?);
-            benchmark_path(Path::new(&args[2]), threads)
+            let ultra = args[3..].iter().any(|a| a == "--ultra");
+            benchmark_path(Path::new(&args[2]), threads, ultra)
         }
         _ => {
             print_usage();
