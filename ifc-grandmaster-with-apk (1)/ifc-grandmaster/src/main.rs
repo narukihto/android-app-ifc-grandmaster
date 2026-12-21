@@ -67,10 +67,14 @@ const VQ_MAX_LEN: usize = 24;
 const WRT_TIER1_BASE: u8 = 0x80;
 const WRT_TIER1_COUNT: usize = 111;
 const WRT_TIER2_BASE: u8 = 0xEF;
+#[allow(dead_code)]
 const WRT_TIER2_PREFIXES: usize = 15;
+#[allow(dead_code)]
 const WRT_MAX_TOKENS: usize = WRT_TIER1_COUNT + WRT_TIER2_PREFIXES * 256;
 const WRT_ESC_BYTE: u8 = 0xFF;
+#[allow(dead_code)]
 const WRT_MIN_LEN: usize = 3;
+#[allow(dead_code)]
 const WRT_MAX_LEN: usize = 24;
 const WORD_TIER1_MAX: usize = 127;
 const DYN_DICT_TIER1: usize = 127;
@@ -363,7 +367,6 @@ impl GlobalWikiIndex {
     }
 }
 
-/// Strictly streaming 1 MB-chunked pre-scan (never calls fs::read on the input file).
 fn scan_global_wiki_index(path: &Path, file_size: u64) -> io::Result<Option<GlobalWikiIndex>> {
     if file_size < 1024 * 1024 {
         return Ok(None);
@@ -376,7 +379,6 @@ fn scan_global_wiki_index(path: &Path, file_size: u64) -> io::Result<Option<Glob
         return Ok(None);
     }
 
-    // Re-open with a fresh 1 MB streaming BufReader so we never hold the whole file.
     let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
     let mut freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(16_384);
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
@@ -1296,12 +1298,12 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 // ============================================================================
-// LAYER 4: FENWICK-TREE ORDER-1/ORDER-2 MODEL + 64-BIT SHIFT RANGE CODER
+// LAYER 4: EXACT BIT-IDENTICAL FENWICK ORDER-1/ORDER-2 MODEL + 64-BIT RANGE CODER
 // ============================================================================
 
 const RANGE_BOT: u64 = 1u64 << 48;
 const RANGE_TOT_BITS: u32 = 12;
-const RANGE_TOT: u32 = 1u32 << RANGE_TOT_BITS;
+const RANGE_TOT: u32 = 1u32 << RANGE_TOT_BITS; // 4096
 const RANGE_ALPHA: usize = 258;
 
 const O2_SLOTS_STD: usize = 4_096;
@@ -1354,26 +1356,6 @@ impl Fenwick258 {
     }
 
     #[inline]
-    fn find_by_cum(&self, target: u32) -> (usize, u32) {
-        let mut idx = 0usize;
-        let mut acc = 0u32;
-        let mut bit = 1usize << 8;
-        while bit > 0 {
-            let next = idx + bit;
-            if next <= RANGE_ALPHA {
-                let t = self.tree[next] as u32;
-                if acc + t <= target {
-                    acc += t;
-                    idx = next;
-                }
-            }
-            bit >>= 1;
-        }
-        let sym = idx.min(RANGE_ALPHA - 1);
-        (sym, acc)
-    }
-
-    #[inline]
     fn add_delta(&mut self, sym: usize, delta: i32) {
         let cur = self.freqs[sym] as i32;
         let next = (cur + delta).clamp(1, 1024) as u16;
@@ -1406,6 +1388,10 @@ struct O2Slot {
     bit: Fenwick258,
 }
 
+/// Exact-partition Order-1 + Order-2 adaptive model:
+/// Every symbol `s` in `0..RANGE_ALPHA` gets a contiguous, non-overlapping
+/// `[low, low + freq)` interval partitioning `0..RANGE_TOT` identically on both
+/// encoder and decoder.
 struct AdaptiveOrder12Model {
     o1: Vec<Fenwick258>,
     o2: Vec<O2Slot>,
@@ -1438,80 +1424,70 @@ impl AdaptiveOrder12Model {
         (slot, key)
     }
 
-    #[inline]
-    fn sym_range(&self, prev1: u8, prev2: u8, sym: usize) -> (u32, u32) {
+    /// Computes exact partitioned CDF `[low; RANGE_ALPHA + 1]` with `cdf[0] = 0` and
+    /// `cdf[RANGE_ALPHA] = RANGE_TOT`, guaranteeing exact 1-to-1 inverse decode.
+    fn build_partition_cdf(&self, prev1: u8, prev2: u8) -> [u32; RANGE_ALPHA + 1] {
         let t1 = &self.o1[prev1 as usize];
-        let low1 = t1.prefix_sum(sym);
-        let f1 = t1.freqs[sym] as u32;
-        let tot1 = t1.total.max(1);
-
+        let tot1 = t1.total.max(1) as u64;
         let (slot, key) = self.o2_index(prev1, prev2);
         let s2 = &self.o2[slot];
-        if s2.used && s2.tag == key {
-            let low2 = s2.bit.prefix_sum(sym);
-            let f2 = s2.bit.freqs[sym] as u32;
-            let tot2 = s2.bit.total.max(1);
-            let p1_low = (low1 as u64 * RANGE_TOT as u64) / tot1 as u64;
-            let p1_f = ((f1 as u64 * RANGE_TOT as u64) / tot1 as u64).max(1);
-            let p2_low = (low2 as u64 * RANGE_TOT as u64) / tot2 as u64;
-            let p2_f = ((f2 as u64 * RANGE_TOT as u64) / tot2 as u64).max(1);
-            let low = ((p1_low * 3 + p2_low * 5) >> 3) as u32;
-            let freq = (((p1_f * 3 + p2_f * 5) >> 3) as u32).max(1);
-            (low.min(RANGE_TOT - freq), freq)
-        } else {
-            let low = ((low1 as u64 * RANGE_TOT as u64) / tot1 as u64) as u32;
-            let freq = (((f1 as u64 * RANGE_TOT as u64) / tot1 as u64) as u32).max(1);
-            (low.min(RANGE_TOT - freq), freq)
+        let use_o2 = s2.used && s2.tag == key;
+        let tot2 = if use_o2 { s2.bit.total.max(1) as u64 } else { 1 };
+
+        let mut weights = [1u32; RANGE_ALPHA];
+        let mut sum_w = 0u64;
+        for s in 0..RANGE_ALPHA {
+            let f1 = t1.freqs[s] as u64;
+            let w = if use_o2 {
+                let f2 = s2.bit.freqs[s] as u64;
+                let p1 = (f1 * 1024) / tot1;
+                let p2 = (f2 * 1024) / tot2;
+                ((p1 * 3 + p2 * 5) >> 3).max(1) as u32
+            } else {
+                (((f1 * 1024) / tot1).max(1)) as u32
+            };
+            weights[s] = w;
+            sum_w += w as u64;
         }
+
+        let mut cdf = [0u32; RANGE_ALPHA + 1];
+        let mut acc = 0u64;
+        for s in 0..RANGE_ALPHA {
+            cdf[s] = acc as u32;
+            let next = ((acc + weights[s] as u64) * RANGE_TOT as u64) / sum_w.max(1);
+            // Guarantee strictly non-decreasing and non-zero width for every symbol.
+            let min_next = (cdf[s] as u64) + 1;
+            let max_next = (RANGE_TOT as u64) - ((RANGE_ALPHA - 1 - s) as u64);
+            acc = next.clamp(min_next, max_next);
+        }
+        cdf[RANGE_ALPHA] = RANGE_TOT;
+        cdf
+    }
+
+    #[inline]
+    fn sym_range(&self, prev1: u8, prev2: u8, sym: usize) -> (u32, u32) {
+        let cdf = self.build_partition_cdf(prev1, prev2);
+        let low = cdf[sym];
+        let freq = cdf[sym + 1] - low;
+        (low, freq)
     }
 
     #[inline]
     fn decode_sym(&self, prev1: u8, prev2: u8, target: u32) -> (usize, u32, u32) {
-        let t1 = &self.o1[prev1 as usize];
-        let tot1 = t1.total.max(1);
-        let (slot, key) = self.o2_index(prev1, prev2);
-        let s2 = &self.o2[slot];
-
-        let (sym, _) = if s2.used && s2.tag == key {
-            let tot2 = s2.bit.total.max(1);
-            let approx_t1 = (target as u64 * tot1 as u64) / RANGE_TOT as u64;
-            let approx_t2 = (target as u64 * tot2 as u64) / RANGE_TOT as u64;
-            let (cand1, _) = t1.find_by_cum(approx_t1 as u32);
-            let (cand2, _) = s2.bit.find_by_cum(approx_t2 as u32);
-            let mut chosen = cand2;
-            let (l1, f1) = self.sym_range(prev1, prev2, cand1);
-            let (l2, f2) = self.sym_range(prev1, prev2, cand2);
-            if target >= l1 && target < l1 + f1 {
-                chosen = cand1;
-            } else if target >= l2 && target < l2 + f2 {
-                chosen = cand2;
+        let cdf = self.build_partition_cdf(prev1, prev2);
+        let mut lo = 0usize;
+        let mut hi = RANGE_ALPHA;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf[mid] <= target {
+                lo = mid;
             } else {
-                for s in 0..RANGE_ALPHA {
-                    let (ls, fs) = self.sym_range(prev1, prev2, s);
-                    if target >= ls && target < ls + fs {
-                        chosen = s;
-                        break;
-                    }
-                }
+                hi = mid;
             }
-            (chosen, 0)
-        } else {
-            let approx = (target as u64 * tot1 as u64) / RANGE_TOT as u64;
-            let (mut cand, _) = t1.find_by_cum(approx as u32);
-            let (lc, fc) = self.sym_range(prev1, prev2, cand);
-            if !(target >= lc && target < lc + fc) {
-                for s in 0..RANGE_ALPHA {
-                    let (ls, fs) = self.sym_range(prev1, prev2, s);
-                    if target >= ls && target < ls + fs {
-                        cand = s;
-                        break;
-                    }
-                }
-            }
-            (cand, 0)
-        };
-        let (low, freq) = self.sym_range(prev1, prev2, sym);
-        (sym, low, freq)
+        }
+        let low = cdf[lo];
+        let freq = cdf[lo + 1] - low;
+        (lo, low, freq)
     }
 
     #[inline]
@@ -1966,6 +1942,7 @@ fn build_cdf_vec(freqs: &[u32]) -> Vec<u32> {
     cdf
 }
 
+#[allow(dead_code)]
 fn multi_table_rans_encode_with_max(symbols: &[u16], max_tables: usize) -> Vec<u8> {
     if symbols.is_empty() {
         return Vec::new();
@@ -2691,7 +2668,7 @@ fn entropy_decode_bytes(
 }
 
 // ============================================================================
-// SINGLE-PATH CHUNK COMPRESSOR (NO DUPLICATE AUTO-RACE / NO ROUND-TRIP)
+// SINGLE-PATH CHUNK COMPRESSOR (FIXED DELTA + EXACT OMEGA_MAX)
 // ============================================================================
 
 struct CompressedChunk {
@@ -2763,7 +2740,7 @@ fn compress_chunk(
         }
     }
 
-    // Single primary path selection (no concurrent multi-compressor race or round-trip)
+    // 1. Structured XML / Text -> OMEGA_MAX
     if is_text_like(raw) || is_wiki_xml_chunk(raw) {
         if let Some(payload) = compress_omega_max_chunk(raw, ultra, global_wiki) {
             return CompressedChunk {
@@ -2773,24 +2750,25 @@ fn compress_chunk(
                 payload,
             };
         }
-    } else if ent > 2.0 {
-        let delta = delta_encode(raw);
-        if shannon_entropy(&delta) + 0.5 < ent {
-            let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
-            drop(delta);
-            if coded.len() < raw.len() {
-                return CompressedChunk {
-                    flags: FLAG_DELTA,
-                    orig_len,
-                    crc,
-                    payload: coded,
-                };
-            }
-        } else {
-            drop(delta);
-        }
     }
 
+    // 2. Numeric / Binary patterns -> DELTA + HYBRID_FAST (if smaller than raw)
+    if !is_text_like(raw) {
+        let delta = delta_encode(raw);
+        let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
+        drop(delta);
+        if coded.len() < raw.len() {
+            return CompressedChunk {
+                flags: FLAG_DELTA,
+                orig_len,
+                crc,
+                payload: coded,
+            };
+        }
+        drop(coded);
+    }
+
+    // 3. Fallback -> HYBRID_FAST
     let coded = encode_hybrid_fast_payload(&lz.compress_lz77(raw));
     if coded.len() + 5 < raw.len() {
         let mut p = Vec::with_capacity(5 + coded.len());
