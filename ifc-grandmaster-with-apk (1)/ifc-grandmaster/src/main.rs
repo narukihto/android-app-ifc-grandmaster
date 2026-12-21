@@ -1,3 +1,5 @@
+mod deflate_codec;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
@@ -18,6 +20,7 @@ const MODE_DIR_TREE: u8 = 1;
 const FLAG_STORE: u8 = 0;
 const FLAG_TEXT_FOLD: u8 = 1;
 const FLAG_DELTA: u8 = 2;
+const FLAG_ZLIB_UNWRAP: u8 = 3;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -33,8 +36,8 @@ const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.75;
 
 // Context Mixing Constants (Strictly Bounded Memory)
-const NUM_ORDERS: usize = 8;
-const ORDER_SLOTS: usize = 16_384; // 8 orders * 16,384 slots * 8 bytes = 1 MB per worker
+const NUM_ORDERS: usize = 12; // 8 byte orders + sparse1 + sparse2 + word hash + run context
+const ORDER_SLOTS: usize = 16_384; // 12 models * 16,384 slots * 8 bytes = 1.5 MB per worker
 const ORDER_MASK: usize = ORDER_SLOTS - 1;
 const PROB_SCALE: u128 = 4096;
 const PROB_BITS: u32 = 12;
@@ -301,8 +304,24 @@ fn delta_decode(input: &[u8]) -> Vec<u8> {
 }
 
 // ============================================================================
-// TURBO-BOUNDED CONTEXT MIXING MODEL (8 Orders x 16,384 Slots = 1 MB Flat Array)
+// PAQ-STYLE LOGISTIC CONTEXT MIXING + SSE/APM (12 Models x 16,384 Slots = 1.5 MB)
 // ============================================================================
+
+const SQUASH_KNOTS: [u16; 17] = [
+    2048, 2550, 2994, 3349, 3608, 3785, 3901, 3976, 4022,
+    4051, 4069, 4079, 4086, 4090, 4092, 4094, 4095,
+];
+
+const INITIAL_WEIGHTS: [i32; NUM_ORDERS] = [
+    128, 192, 256, 320, 384, 448, 512, 576, // orders 0..7
+    224, 192, // sparse skip-1, skip-2
+    416, // word/token hash model
+    256, // run-length context model
+];
+
+const SSE_BUCKETS: usize = 32;
+const SSE_CONTEXTS: usize = 32;
+const SSE_SIZE: usize = SSE_BUCKETS * SSE_CONTEXTS; // 1024 slots
 
 #[derive(Clone, Copy)]
 struct CtxSlot {
@@ -321,14 +340,97 @@ impl Default for CtxSlot {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SseSlot {
+    p: u16,
+    count: u16,
+}
+
+struct MixPrediction {
+    p_final: u32,
+    p_mix: u32,
+    indices: [usize; NUM_ORDERS],
+    tags: [u32; NUM_ORDERS],
+    stretched: [i16; NUM_ORDERS],
+    sse_idx: usize,
+}
+
+fn build_squash_table() -> Box<[u16; 4096]> {
+    let mut table = Box::new([2048u16; 4096]);
+    for idx in 0..4096usize {
+        let x = (idx as i32) - 2048;
+        let p = if x >= 0 {
+            let ax = x.min(2047);
+            let seg = (ax >> 7) as usize;
+            let rem = ax & 127;
+            let a = SQUASH_KNOTS[seg] as i32;
+            let b = SQUASH_KNOTS[seg + 1] as i32;
+            (a + (((b - a) * rem) >> 7)).clamp(2048, 4095) as u16
+        } else {
+            let ax = (-x).min(2047);
+            let seg = (ax >> 7) as usize;
+            let rem = ax & 127;
+            let a = SQUASH_KNOTS[seg] as i32;
+            let b = SQUASH_KNOTS[seg + 1] as i32;
+            let pos_p = (a + (((b - a) * rem) >> 7)).clamp(2048, 4095);
+            (4096 - pos_p).clamp(1, 2048) as u16
+        };
+        table[idx] = p;
+    }
+    table
+}
+
+fn build_stretch_table(squash: &[u16; 4096]) -> Box<[i16; 4096]> {
+    let mut table = Box::new([0i16; 4096]);
+    for p in 0..4096usize {
+        if p <= 1 {
+            table[p] = -2047;
+        } else if p >= 4095 {
+            table[p] = 2047;
+        } else {
+            // Binary search exact inverse on monotonic pure-integer squash table
+            let target = p as u16;
+            let mut lo = 0usize;
+            let mut hi = 4095usize;
+            while lo < hi {
+                let mid = (lo + hi) >> 1;
+                if squash[mid] < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            table[p] = ((lo as i32) - 2048).clamp(-2047, 2047) as i16;
+        }
+    }
+    table
+}
+
 struct ContextModel {
     tables: Box<[[CtxSlot; ORDER_SLOTS]; NUM_ORDERS]>,
+    weights: [i32; NUM_ORDERS],
+    sse: Box<[SseSlot; SSE_SIZE]>,
+    squash: Box<[u16; 4096]>,
+    stretch: Box<[i16; 4096]>,
 }
 
 impl ContextModel {
     fn new() -> Self {
+        let squash = build_squash_table();
+        let stretch = build_stretch_table(&squash);
+        let mut sse = Box::new([SseSlot { p: 2048, count: 0 }; SSE_SIZE]);
+        for b in 0..SSE_BUCKETS {
+            let init_p = (((b as u16) << 7) + 64).clamp(1, 4095);
+            for c in 0..SSE_CONTEXTS {
+                sse[(b << 5) | c] = SseSlot { p: init_p, count: 0 };
+            }
+        }
         Self {
             tables: Box::new([[CtxSlot::default(); ORDER_SLOTS]; NUM_ORDERS]),
+            weights: INITIAL_WEIGHTS,
+            sse,
+            squash,
+            stretch,
         }
     }
 
@@ -339,32 +441,50 @@ impl ContextModel {
                 *slot = CtxSlot::default();
             }
         }
+        self.weights = INITIAL_WEIGHTS;
+        for b in 0..SSE_BUCKETS {
+            let init_p = (((b as u16) << 7) + 64).clamp(1, 4095);
+            for c in 0..SSE_CONTEXTS {
+                self.sse[(b << 5) | c] = SseSlot { p: init_p, count: 0 };
+            }
+        }
     }
 
-    /// Compute rolling FNV-1a hashes for orders 0..7 in a single tight pass.
+    /// Compute rolling FNV-1a hashes for orders 0..7 plus sparse, word, and run models.
     #[inline]
-    fn compute_hashes(history: &[u8; 8]) -> [u32; NUM_ORDERS] {
+    fn compute_hashes(history: &[u8; 8], word_hash: u32, run_len: u32) -> [u32; NUM_ORDERS] {
         const FNV_OFFSET: u32 = 0x811C_9DC5;
         const FNV_PRIME: u32 = 0x0100_0193;
         let mut h = FNV_OFFSET;
         let mut hashes = [0u32; NUM_ORDERS];
         // history[7] is the most recent byte, history[0] is oldest
-        for order in 0..NUM_ORDERS {
+        for order in 0..8 {
             let b = history[7 - order] as u32;
             h ^= b;
             h = h.wrapping_mul(FNV_PRIME);
             hashes[order] = h;
         }
+        // Model 8: Sparse skip-1 (byte[i-1], byte[i-3])
+        let s1 = ((history[7] as u32) << 8) ^ (history[5] as u32);
+        hashes[8] = s1.wrapping_mul(0x9E37_79B9) ^ 0x51F1_23A7;
+        // Model 9: Sparse skip-2 (byte[i-1], byte[i-4])
+        let s2 = ((history[7] as u32) << 8) ^ (history[4] as u32);
+        hashes[9] = s2.wrapping_mul(0x85EB_CA6B) ^ 0xC2B2_AE35;
+        // Model 10: Word/token rolling hash combined with last byte
+        hashes[10] = word_hash.wrapping_mul(0x27D4_EB2D) ^ (history[7] as u32);
+        // Model 11: Run-length bucket + last two bytes
+        let rbucket = (32 - run_len.min(64).leading_zeros()).min(7);
+        let rctx = ((history[7] as u32) << 11) ^ ((history[6] as u32) << 3) ^ rbucket;
+        hashes[11] = rctx.wrapping_mul(0x1656_67B1);
         hashes
     }
 
     #[inline]
-    fn mix_and_predict(&self, hashes: &[u32; NUM_ORDERS], bit_ctx: u32) -> (u32, [usize; NUM_ORDERS], [u32; NUM_ORDERS]) {
-        const ORDER_WEIGHTS: [u64; NUM_ORDERS] = [1, 2, 4, 7, 11, 16, 22, 28];
-        let mut weighted_p1: u64 = 0;
-        let mut total_w: u64 = 0;
+    fn mix_and_predict(&self, hashes: &[u32; NUM_ORDERS], bit_ctx: u32) -> MixPrediction {
         let mut indices = [0usize; NUM_ORDERS];
         let mut tags = [0u32; NUM_ORDERS];
+        let mut stretched = [0i16; NUM_ORDERS];
+        let mut acc: i64 = 0;
 
         for order in 0..NUM_ORDERS {
             let mixed = hashes[order].wrapping_mul(0x9E37_79B9) ^ bit_ctx.wrapping_mul(0x85EB_CA6B);
@@ -374,34 +494,54 @@ impl ContextModel {
             tags[order] = tag;
 
             let slot = self.tables[order][idx];
-            if slot.tag == tag {
+            let p_i = if slot.tag == tag {
                 let c0 = slot.c0 as u64;
                 let c1 = slot.c1 as u64;
                 let sum = c0 + c1;
                 if sum > 0 {
-                    let p = (c1 << PROB_BITS) / sum;
-                    let w = ORDER_WEIGHTS[order];
-                    weighted_p1 += p * w;
-                    total_w += w;
+                    ((c1 << PROB_BITS) / sum).clamp(1, (PROB_SCALE - 1) as u64) as usize
+                } else {
+                    2048
                 }
-            }
+            } else {
+                2048
+            };
+            let s_i = self.stretch[p_i];
+            stretched[order] = s_i;
+            acc += (self.weights[order] as i64) * (s_i as i64);
         }
 
-        let p1 = if total_w > 0 {
-            (weighted_p1 / total_w) as u32
+        let logit = (acc >> 10).clamp(-2047, 2047) as i32;
+        let p_mix = self.squash[(logit + 2048) as usize] as u32;
+
+        // Secondary Symbol Estimation (SSE / APM)
+        let bucket = ((p_mix as usize) >> 7).min(SSE_BUCKETS - 1);
+        let sse_idx = (bucket << 5) | ((bit_ctx as usize) & (SSE_CONTEXTS - 1));
+        let sse_slot = self.sse[sse_idx];
+        let p_final = if sse_slot.count < 4 {
+            ((p_mix * 7) + (sse_slot.p as u32)) >> 3
         } else {
-            (PROB_SCALE / 2) as u32
-        };
-        (p1.clamp(1, (PROB_SCALE - 1) as u32), indices, tags)
+            ((p_mix * 3) + (sse_slot.p as u32)) >> 2
+        }
+        .clamp(1, (PROB_SCALE - 1) as u32);
+
+        MixPrediction {
+            p_final,
+            p_mix,
+            indices,
+            tags,
+            stretched,
+            sse_idx,
+        }
     }
 
     #[inline]
-    fn update(&mut self, indices: &[usize; NUM_ORDERS], tags: &[u32; NUM_ORDERS], bit: u8) {
+    fn update(&mut self, pred: &MixPrediction, bit: u8) {
+        // 1. Update all 12 direct-mapped context tables with graceful bit-shift aging
         for order in 0..NUM_ORDERS {
-            let slot = &mut self.tables[order][indices[order]];
-            let tag = tags[order];
+            let slot = &mut self.tables[order][pred.indices[order]];
+            let tag = pred.tags[order];
             if slot.tag != tag {
-                // Graceful bit-shift aging on hash collision
                 slot.c0 = (slot.c0 >> 2).max(1);
                 slot.c1 = (slot.c1 >> 2).max(1);
                 slot.tag = tag;
@@ -411,12 +551,25 @@ impl ContextModel {
             } else {
                 slot.c0 = slot.c0.saturating_add(1);
             }
-            // Graceful bit-shift aging on counter overflow
             if slot.c0 >= 16_384 || slot.c1 >= 16_384 {
                 slot.c0 = (slot.c0 >> 1).max(1);
                 slot.c1 = (slot.c1 >> 1).max(1);
             }
         }
+
+        // 2. Online adaptive Logistic Mixer weight update
+        let err = ((bit as i32) << PROB_BITS) - (pred.p_mix as i32);
+        for order in 0..NUM_ORDERS {
+            let delta = ((err as i64) * (pred.stretched[order] as i64)) >> 19;
+            self.weights[order] = (self.weights[order] + (delta as i32)).clamp(-2048, 4096);
+        }
+
+        // 3. Update SSE/APM calibration slot
+        let sse_slot = &mut self.sse[pred.sse_idx];
+        let target = if bit == 1 { 4095i32 } else { 1i32 };
+        let cur = sse_slot.p as i32;
+        sse_slot.p = (cur + ((target - cur) >> 4)).clamp(1, 4095) as u16;
+        sse_slot.count = sse_slot.count.saturating_add(1);
     }
 }
 
@@ -757,29 +910,48 @@ struct CompressedChunk {
     payload: Vec<u8>,
 }
 
+#[inline]
+fn update_word_hash(word_hash: &mut u32, byte: u8) {
+    let is_word = byte.is_ascii_alphanumeric() || byte == b'_';
+    if is_word {
+        let lower = byte.to_ascii_lowercase() as u32;
+        *word_hash = (*word_hash ^ lower).wrapping_mul(0x0100_0193);
+    } else {
+        *word_hash = 0x811C_9DC5;
+    }
+}
+
 fn entropy_encode_bytes(data: &[u8], model: &mut ContextModel, matcher: &mut MatchModel) -> Vec<u8> {
     model.reset();
     matcher.reset();
     let mut enc = ArithmeticEncoder::with_capacity(data.len() / 2 + 64);
     let mut history = [0u8; 8];
+    let mut word_hash: u32 = 0x811C_9DC5;
+    let mut run_len: u32 = 0;
 
     for pos in 0..data.len() {
-        let hashes = ContextModel::compute_hashes(&history);
+        let hashes = ContextModel::compute_hashes(&history, word_hash, run_len);
         matcher.prepare_byte(data, pos);
         let byte = data[pos];
         let mut partial: u32 = 1;
 
         for bit_idx in (0..8).rev() {
             let bit = (byte >> bit_idx) & 1;
-            let (base_p1, indices, tags) = model.mix_and_predict(&hashes, partial);
-            let p1 = matcher.blend_prob(base_p1, bit_idx);
+            let pred = model.mix_and_predict(&hashes, partial);
+            let p1 = matcher.blend_prob(pred.p_final, bit_idx);
             enc.encode_bit(bit, p1);
-            model.update(&indices, &tags, bit);
+            model.update(&pred, bit);
             matcher.notify_bit(bit_idx, bit);
             partial = (partial << 1) | (bit as u32);
         }
 
         matcher.finish_byte(data, pos);
+        if byte == history[7] {
+            run_len = run_len.saturating_add(1);
+        } else {
+            run_len = 1;
+        }
+        update_word_hash(&mut word_hash, byte);
         history.copy_within(1..8, 0);
         history[7] = byte;
     }
@@ -798,18 +970,20 @@ fn entropy_decode_bytes(
     let mut dec = ArithmeticDecoder::new(payload);
     let mut out = Vec::with_capacity(out_len);
     let mut history = [0u8; 8];
+    let mut word_hash: u32 = 0x811C_9DC5;
+    let mut run_len: u32 = 0;
 
     for pos in 0..out_len {
-        let hashes = ContextModel::compute_hashes(&history);
+        let hashes = ContextModel::compute_hashes(&history, word_hash, run_len);
         matcher.prepare_byte(&out, pos);
         let mut partial: u32 = 1;
         let mut byte = 0u8;
 
         for bit_idx in (0..8).rev() {
-            let (base_p1, indices, tags) = model.mix_and_predict(&hashes, partial);
-            let p1 = matcher.blend_prob(base_p1, bit_idx);
+            let pred = model.mix_and_predict(&hashes, partial);
+            let p1 = matcher.blend_prob(pred.p_final, bit_idx);
             let bit = dec.decode_bit(p1);
-            model.update(&indices, &tags, bit);
+            model.update(&pred, bit);
             matcher.notify_bit(bit_idx, bit);
             partial = (partial << 1) | (bit as u32);
             byte = (byte << 1) | bit;
@@ -817,6 +991,12 @@ fn entropy_decode_bytes(
 
         out.push(byte);
         matcher.finish_byte(&out, pos);
+        if byte == history[7] {
+            run_len = run_len.saturating_add(1);
+        } else {
+            run_len = 1;
+        }
+        update_word_hash(&mut word_hash, byte);
         history.copy_within(1..8, 0);
         history[7] = byte;
     }
@@ -835,6 +1015,21 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
             crc,
             payload: raw.to_vec(),
         };
+    }
+
+    // 0. Domain-aware lossless zlib/FlateDecode unwrap (beats DEFLATE inside PDFs/ZIPs/PNGs)
+    if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
+        let mut p = Vec::with_capacity(4 + unwrapped.len());
+        p.extend_from_slice(&(unwrapped.len() as u32).to_le_bytes());
+        p.extend_from_slice(&entropy_encode_bytes(&unwrapped, model, matcher));
+        if p.len() < raw.len() {
+            return CompressedChunk {
+                flags: FLAG_ZLIB_UNWRAP,
+                orig_len,
+                crc,
+                payload: p,
+            };
+        }
     }
 
     let ent = shannon_entropy(raw);
@@ -935,6 +1130,22 @@ fn decompress_chunk(
         FLAG_DELTA => {
             let delta = entropy_decode_bytes(payload, orig_len, model, matcher);
             delta_decode(&delta)
+        }
+        FLAG_ZLIB_UNWRAP => {
+            if payload.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated ZLIB_UNWRAP chunk header",
+                ));
+            }
+            let unw_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let unwrapped = entropy_decode_bytes(&payload[4..], unw_len, model, matcher);
+            deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupted archive (CRC32 integrity failed in ZUN1): {}", e),
+                )
+            })?
         }
         other => {
             return Err(io::Error::new(
