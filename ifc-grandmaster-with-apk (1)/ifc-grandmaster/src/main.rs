@@ -34,7 +34,9 @@ const ENTRY_END_OF_ARCHIVE: u8 = 2;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks for mobile ARM64 L3/RAM balance
 const IO_BUF_SIZE: usize = 64 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
-const HIGH_ENTROPY_THRESHOLD: f64 = 7.75;
+const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
+const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
+const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
 // Context Mixing Constants (Strictly Bounded Memory)
 const NUM_ORDERS: usize = 12; // 8 byte orders + sparse1 + sparse2 + word hash + run context
@@ -1042,6 +1044,23 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
             crc,
             payload: raw.to_vec(),
         };
+    }
+
+    // Fast 32 KB trial probe for borderline high-entropy chunks (e.g., scanned JPEG PDFs
+    // mixed with small PDF headers): keeps ~100 MB/s speed while preserving full v2.0 ratio
+    // on genuinely compressible files.
+    if ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
+        let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
+        let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
+        let sample_coded = entropy_encode_bytes(sample, model, matcher);
+        if sample_coded.len() * 100 >= sample.len() * 99 {
+            return CompressedChunk {
+                flags: FLAG_STORE,
+                orig_len,
+                crc,
+                payload: raw.to_vec(),
+            };
+        }
     }
 
     // Choose adaptive pre-processor transform
