@@ -474,27 +474,34 @@ fn omega_xml_split_streams(
     let mut last_id = 0u64;
     let mut last_ts = 0u64;
 
-    let resolve_title_id = |title: &[u8],
-                            global: Option<&GlobalWikiIndex>,
-                            local: &mut HashMap<&[u8], u32>,
-                            next_local: &mut u32,
-                            sb: &mut Vec<u8>|
-     -> (u8, u32) {
-        if let Some(g) = global {
-            if let Some(&gid) = g.title_to_id.get(title) {
-                return (1u8, gid);
+    macro_rules! resolve_title_id {
+        ($title:expr) => {{
+            let title: &[u8] = $title;
+            if let Some(g) = global_wiki {
+                if let Some(&gid) = g.title_to_id.get(title) {
+                    (1u8, gid)
+                } else if let Some(&lid) = local_title_to_id.get(title) {
+                    (0u8, lid)
+                } else {
+                    let lid = next_local_id;
+                    next_local_id += 1;
+                    local_title_to_id.insert(title, lid);
+                    push_varint(&mut stream_b, title.len() as u64);
+                    stream_b.extend_from_slice(title);
+                    (0u8, lid)
+                }
+            } else if let Some(&lid) = local_title_to_id.get(title) {
+                (0u8, lid)
+            } else {
+                let lid = next_local_id;
+                next_local_id += 1;
+                local_title_to_id.insert(title, lid);
+                push_varint(&mut stream_b, title.len() as u64);
+                stream_b.extend_from_slice(title);
+                (0u8, lid)
             }
-        }
-        if let Some(&lid) = local.get(title) {
-            return (0u8, lid);
-        }
-        let lid = *next_local;
-        *next_local += 1;
-        local.insert(title, lid);
-        push_varint(sb, title.len() as u64);
-        sb.extend_from_slice(title);
-        (0u8, lid)
-    };
+        }};
+    }
 
     let lookup_link_id = |target: &[u8],
                           global: Option<&GlobalWikiIndex>,
@@ -554,13 +561,7 @@ fn omega_xml_split_streams(
             } else if code == 11 {
                 if let Some(end_t) = find_subslice(input, b"</title>", pos) {
                     let title = &input[pos..end_t];
-                    let (domain, tid) = resolve_title_id(
-                        title,
-                        global_wiki,
-                        &mut local_title_to_id,
-                        &mut next_local_id,
-                        &mut stream_b,
-                    );
+                    let (domain, tid) = resolve_title_id!(title);
                     stream_a.push(0xA2);
                     stream_a.push(domain);
                     push_varint(&mut stream_a, tid as u64);
@@ -1269,7 +1270,7 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 // ============================================================================
 
 const RANGE_BOT: u64 = 1u64 << 48;
-const RANGE_TOT_BITS: u32 = 12; // 4096 (power-of-2 for fast shifts)
+const RANGE_TOT_BITS: u32 = 12;
 const RANGE_TOT: u32 = 1u32 << RANGE_TOT_BITS;
 const RANGE_ALPHA: usize = 258;
 const O2_SLOTS: usize = 65_536;
@@ -1325,7 +1326,7 @@ impl Fenwick258 {
     fn find_by_cum(&self, target: u32) -> (usize, u32) {
         let mut idx = 0usize;
         let mut acc = 0u32;
-        let mut bit = 1usize << 8; // >= 258
+        let mut bit = 1usize << 8;
         while bit > 0 {
             let next = idx + bit;
             if next <= RANGE_ALPHA {
@@ -1374,8 +1375,8 @@ struct O2Slot {
 }
 
 struct AdaptiveOrder12Model {
-    o1: Vec<Fenwick258>, // 256 Fenwick trees
-    o2: Vec<O2Slot>,     // Fixed 65,536 direct-mapped slots (~34 MB max)
+    o1: Vec<Fenwick258>,
+    o2: Vec<O2Slot>,
 }
 
 impl AdaptiveOrder12Model {
@@ -1411,7 +1412,6 @@ impl AdaptiveOrder12Model {
             let low2 = s2.bit.prefix_sum(sym);
             let f2 = s2.bit.freqs[sym] as u32;
             let tot2 = s2.bit.total.max(1);
-            // 3/8 Order-1 + 5/8 Order-2 in power-of-2 RANGE_TOT (4096)
             let p1_low = (low1 as u64 * RANGE_TOT as u64) / tot1 as u64;
             let p1_f = ((f1 as u64 * RANGE_TOT as u64) / tot1 as u64).max(1);
             let p2_low = (low2 as u64 * RANGE_TOT as u64) / tot2 as u64;
@@ -2891,7 +2891,6 @@ fn compress_chunk(
         }
     }
 
-    // Full Auto-Race across FLAG_OMEGA_MAX, FLAG_BWT_WRT, and FLAG_HYBRID_FAST
     let mut best: Option<CompressedChunk> = None;
 
     if let Some(payload) = compress_omega_max_chunk(raw, ultra, global_wiki) {
