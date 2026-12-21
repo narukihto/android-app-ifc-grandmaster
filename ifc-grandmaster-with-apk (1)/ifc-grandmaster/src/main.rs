@@ -826,7 +826,7 @@ impl FastLzMatcher {
     #[inline]
     fn hash4(&self, data: &[u8], pos: usize) -> usize {
         let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        ((v.wrapping_mul(0x9E37_79B1)) >> (32 - LZ_HASH_BITS.min(24))) & self.hash_mask
+        (((v.wrapping_mul(0x9E37_79B1)) >> (32 - LZ_HASH_BITS.min(24))) as usize) & self.hash_mask
     }
 
     fn compress_lz77(&mut self, data: &[u8]) -> LzTokenStream {
@@ -920,7 +920,7 @@ struct Order1RansModel {
 
 impl Order1RansModel {
     fn new() -> Self {
-        let mut freqs = vec![[1u32; 256]; 256];
+        let freqs = vec![[1u32; 256]; 256];
         let totals = [256u32; 256];
         let mut cdf = vec![[0u32; 257]; 256];
         for ctx in 0..256 {
