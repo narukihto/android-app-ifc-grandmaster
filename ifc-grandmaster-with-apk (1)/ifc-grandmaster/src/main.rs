@@ -1069,9 +1069,11 @@ impl RansEncoder {
     }
 
     fn finish(mut self) -> Vec<u8> {
-        self.out.extend_from_slice(&self.state.to_le_bytes());
         self.out.reverse();
-        self.out
+        let mut buf = Vec::with_capacity(4 + self.out.len());
+        buf.extend_from_slice(&self.state.to_le_bytes());
+        buf.extend_from_slice(&self.out);
+        buf
     }
 }
 
@@ -1085,12 +1087,10 @@ where
             "Truncated rANS payload",
         ));
     }
-    let mut rev = Vec::with_capacity(payload.len());
-    rev.extend_from_slice(payload);
-    rev.reverse();
 
-    let mut state = u32::from_le_bytes([rev[0], rev[1], rev[2], rev[3]]);
-    let mut pos = 4usize;
+    let mut state = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let stream = &payload[4..];
+    let mut pos = 0usize;
     let mut out = Vec::with_capacity(count);
 
     for _ in 0..count {
@@ -1099,8 +1099,8 @@ where
         out.push(sym);
         state = s.freq * (state >> RANS_SCALE_BITS) + cum - s.start;
         while state < RANS_L {
-            let b = if pos < rev.len() {
-                let v = rev[pos];
+            let b = if pos < stream.len() {
+                let v = stream[pos];
                 pos += 1;
                 v
             } else {
