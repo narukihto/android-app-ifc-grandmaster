@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const FLAG_OMEGA_MAX: u8 = 8;
+
 fn bin_path() -> PathBuf {
     if let Ok(p) = std::env::var("CARGO_BIN_EXE_ifc") {
         return PathBuf::from(p);
@@ -12,7 +14,14 @@ fn bin_path() -> PathBuf {
     p.push("release");
     p.push("ifc");
     if !p.exists() {
-        let debug_p = p.with_file_name("ifc").parent().unwrap().parent().unwrap().join("debug").join("ifc");
+        let debug_p = p
+            .with_file_name("ifc")
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("debug")
+            .join("ifc");
         if debug_p.exists() {
             return debug_p;
         }
@@ -85,8 +94,8 @@ fn test_repetitive_structured_text_xml_json() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7),
-        "expected HYBRID_FAST (6), TextFold (1), DynDict (5), or BWT_WRT (7), got {}",
+        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX),
+        "expected HYBRID_FAST (6), TextFold (1), DynDict (5), BWT_WRT (7), or OMEGA_MAX (8), got {}",
         flag
     );
 
@@ -123,8 +132,8 @@ fn test_binary_numeric_pattern_delta() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 2 | 6 | 7),
-        "expected HYBRID_FAST (6), Delta flag (2), or BWT_WRT (7), got {}",
+        matches!(flag, 2 | 6 | 7 | FLAG_OMEGA_MAX),
+        "expected HYBRID_FAST (6), Delta flag (2), BWT_WRT (7), or OMEGA_MAX (8), got {}",
         flag
     );
 
@@ -302,7 +311,7 @@ fn test_ultra_flag_roundtrip_and_flag() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7),
+        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX),
         "unexpected flag in ultra mode: {}",
         flag
     );
