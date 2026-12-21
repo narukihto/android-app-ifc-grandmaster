@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 // ============================================================================
-// FORMAT CONSTANTS (IFC9)
+// FORMAT CONSTANTS (IFC9 + IFC-OMEGA)
 // ============================================================================
 
 const MAGIC: &[u8; 4] = b"IFC9";
@@ -26,6 +26,7 @@ const FLAG_RAW_CM: u8 = 4;
 const FLAG_DICT_CM: u8 = 5;
 const FLAG_HYBRID_FAST: u8 = 6;
 const FLAG_BWT_WRT: u8 = 7;
+const FLAG_OMEGA_MAX: u8 = 8;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -36,14 +37,26 @@ const ENTRY_END_OF_ARCHIVE: u8 = 2;
 
 // Chunking & Pre-Processor Constants
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;
-const BWT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const BWT_BLOCK_SIZE_STD: usize = 4 * 1024 * 1024;
+const BWT_BLOCK_SIZE_ULTRA: usize = 8 * 1024 * 1024;
 const IO_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
-// Stage 1: Zero-Escape Single-Byte WRT Constants
+// Layer 2: Zero-Escape Semantic VQ-WRT Constants
+const VQ_TIER1_BASE: u8 = 0x80;
+const VQ_TIER1_COUNT: usize = 96; // 0x80..=0xDF
+const VQ_TIER2_BASE: u8 = 0xE0;
+const VQ_TIER2_PREFIXES: usize = 30; // 0xE0..=0xFD
+const VQ_TIER2_COUNT: usize = VQ_TIER2_PREFIXES * 256; // 7,680
+const VQ_MAX_TOKENS: usize = (VQ_TIER1_COUNT + VQ_TIER2_COUNT).min(16_384);
+const VQ_ESC_BYTE: u8 = 0xFF;
+const VQ_MIN_LEN: usize = 3;
+const VQ_MAX_LEN: usize = 24;
+
+// Legacy WRT / Dict Constants (Flags 5..=7)
 const WRT_TIER1_BASE: u8 = 0x80;
 const WRT_TIER1_COUNT: usize = 111;
 const WRT_TIER2_BASE: u8 = 0xEF;
@@ -53,8 +66,6 @@ const WRT_MAX_TOKENS: usize = WRT_TIER1_COUNT + WRT_TIER2_COUNT;
 const WRT_ESC_BYTE: u8 = 0xFF;
 const WRT_MIN_LEN: usize = 3;
 const WRT_MAX_LEN: usize = 24;
-
-// Legacy Dictionary Constants
 const WORD_TIER1_MAX: usize = 127;
 const DYN_DICT_TIER1: usize = 127;
 
@@ -73,7 +84,8 @@ const RANS_SCALE: u32 = 1u32 << RANS_SCALE_BITS;
 
 // Multi-Table rANS Constants
 const MT_SUBBLOCK_SIZE: usize = 16 * 1024;
-const MT_NUM_TABLES: usize = 6;
+const OMEGA_NUM_TABLES: usize = 8;
+const BWT_NUM_TABLES: usize = 6;
 const MT_ALPHABET_SIZE: usize = 258;
 
 // Legacy PAQ Constants
@@ -94,7 +106,7 @@ const TEXT_TOKENS: &[&[u8]] = &[
 ];
 
 // ============================================================================
-// CRC32 & ENTROPY
+// CRC32, ENTROPY & INTEGRITY HELPERS
 // ============================================================================
 
 const fn build_crc32_table() -> [u32; 256] {
@@ -125,6 +137,14 @@ fn crc32(data: &[u8]) -> u32 {
         crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[inline]
+fn corrupt_err(stage: &str, e: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("corrupted {} stream (integrity check failed): {}", stage, e),
+    )
 }
 
 fn shannon_entropy(data: &[u8]) -> f64 {
@@ -164,48 +184,358 @@ fn is_text_like(data: &[u8]) -> bool {
     (printable as f64) / (sample_len as f64) >= 0.85 && markup >= 8
 }
 
-fn corrupt_err(stage: &str, e: io::Error) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("corrupted {} stream (integrity check failed): {}", stage, e),
-    )
+fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint(data: &[u8], off: &mut usize) -> io::Result<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *off >= data.len() || shift > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad varint"));
+        }
+        let b = data[*off];
+        *off += 1;
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
 }
 
 // ============================================================================
-// STAGE 1: WRT, STAGE 2: BWT, STAGE 3: MTF+RLE0, STAGE 4: MULTI-TABLE rANS
+// LAYER 1: DYNAMIC WIKIPEDIA XML & KNOWLEDGE-GRAPH STREAM SPLITTER
+// ============================================================================
+
+const XML_BOILERPLATE_TAGS: &[(&[u8], u8)] = &[
+    (b"<page>", 1),
+    (b"</page>", 2),
+    (b"<revision>", 3),
+    (b"</revision>", 4),
+    (b"<timestamp>", 5),
+    (b"</timestamp>", 6),
+    (b"<contributor>", 7),
+    (b"</contributor>", 8),
+    (b"<text xml:space=\"preserve\">", 9),
+    (b"</text>", 10),
+    (b"<title>", 11),
+    (b"</title>", 12),
+    (b"<id>", 13),
+    (b"</id>", 14),
+];
+
+fn is_wiki_xml_chunk(data: &[u8]) -> bool {
+    if data.len() < 256 {
+        return false;
+    }
+    let sample = &data[..data.len().min(256 * 1024)];
+    let has_page = sample.windows(6).any(|w| w == b"<page>");
+    let has_title = sample.windows(7).any(|w| w == b"<title>");
+    let has_text = sample.windows(5).any(|w| w == b"<text");
+    has_page && (has_title || has_text)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| start + p)
+}
+
+fn omega_xml_split(input: &[u8]) -> Option<Vec<u8>> {
+    if !is_wiki_xml_chunk(input) {
+        return None;
+    }
+    let mut stream_a: Vec<u8> = Vec::with_capacity(input.len() / 8); // Structure & Timestamps
+    let mut stream_b: Vec<u8> = Vec::with_capacity(input.len() / 16); // Titles & Link Graph
+    let mut stream_c: Vec<u8> = Vec::with_capacity(input.len() / 2); // Article Body Text
+    let mut stream_d: Vec<u8> = Vec::with_capacity(input.len() / 16); // Residual / Escapes
+
+    let mut title_to_id: HashMap<&[u8], u32> = HashMap::with_capacity(16_384);
+    let mut next_title_id = 0u32;
+    let mut last_id = 0u64;
+
+    let mut pos = 0usize;
+    while pos < input.len() {
+        // 1. Check boilerplate XML tags
+        let mut matched_tag = None;
+        for &(tag, code) in XML_BOILERPLATE_TAGS {
+            if input[pos..].starts_with(tag) {
+                matched_tag = Some((tag, code));
+                break;
+            }
+        }
+        if let Some((tag, code)) = matched_tag {
+            stream_a.push(code);
+            pos += tag.len();
+
+            if code == 13 {
+                // <id>...</id> delta varint
+                if let Some(end_id) = find_subslice(input, b"</id>", pos) {
+                    let id_slice = &input[pos..end_id];
+                    if let Ok(s) = std::str::from_utf8(id_slice) {
+                        if let Ok(num) = s.trim().parse::<u64>() {
+                            let diff = num.wrapping_sub(last_id);
+                            last_id = num;
+                            stream_a.push(0xA1);
+                            push_varint(&mut stream_a, diff);
+                            pos = end_id + 5;
+                            continue;
+                        }
+                    }
+                }
+            } else if code == 11 {
+                // <title>...</title> indexed into Stream B
+                if let Some(end_t) = find_subslice(input, b"</title>", pos) {
+                    let title = &input[pos..end_t];
+                    let id = if let Some(&existing) = title_to_id.get(title) {
+                        existing
+                    } else {
+                        let id = next_title_id;
+                        next_title_id += 1;
+                        title_to_id.insert(title, id);
+                        push_varint(&mut stream_b, title.len() as u64);
+                        stream_b.extend_from_slice(title);
+                        id
+                    };
+                    stream_a.push(0xA2);
+                    push_varint(&mut stream_a, id as u64);
+                    pos = end_t + 8;
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        // 2. Check internal wiki links [[Target]] or [[Target|Alias]]
+        if input[pos..].starts_with(b"[[") {
+            let close = find_subslice(input, b"]]", pos + 2);
+            if let Some(end_link) = close {
+                let inner = &input[pos + 2..end_link];
+                if inner.len() <= 256 && !inner.contains(&b'\n') {
+                    let target = match inner.iter().position(|&b| b == b'|') {
+                        Some(pipe) => &inner[..pipe],
+                        None => inner,
+                    };
+                    if let Some(&id) = title_to_id.get(target) {
+                        // Emit compact link token in Stream C referencing Stream B graph
+                        stream_c.push(0xFE);
+                        push_varint(&mut stream_c, id as u64);
+                        if let Some(pipe) = inner.iter().position(|&b| b == b'|') {
+                            let alias = &inner[pipe + 1..];
+                            stream_c.push(1);
+                            push_varint(&mut stream_c, alias.len() as u64);
+                            stream_c.extend_from_slice(alias);
+                        } else {
+                            stream_c.push(0);
+                        }
+                        pos = end_link + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Normal byte -> Stream C (or Stream D if non-ASCII escape)
+        let b = input[pos];
+        if b < 0x80 {
+            stream_c.push(b);
+        } else {
+            stream_c.push(0xFF);
+            stream_d.push(b);
+        }
+        pos += 1;
+    }
+
+    let mut out = Vec::with_capacity(
+        24 + stream_a.len() + stream_b.len() + stream_c.len() + stream_d.len(),
+    );
+    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    for s in [&stream_a, &stream_b, &stream_c, &stream_d] {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&stream_a);
+    out.extend_from_slice(&stream_b);
+    out.extend_from_slice(&stream_c);
+    out.extend_from_slice(&stream_d);
+
+    (out.len() < input.len()).then_some(out)
+}
+
+fn omega_xml_reconstruct(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if payload.len() < 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short XML split"));
+    }
+    let orig_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if orig_len != expected_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "XML len mismatch"));
+    }
+    let l_a = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    let l_b = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
+    let l_c = u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
+    let l_d = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
+    let total_streams = l_a
+        .checked_add(l_b)
+        .and_then(|x| x.checked_add(l_c))
+        .and_then(|x| x.checked_add(l_d))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "XML size overflow"))?;
+    if 20 + total_streams > payload.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated XML streams"));
+    }
+    let stream_a = &payload[20..20 + l_a];
+    let stream_b = &payload[20 + l_a..20 + l_a + l_b];
+    let stream_c = &payload[20 + l_a + l_b..20 + l_a + l_b + l_c];
+    let stream_d = &payload[20 + l_a + l_b + l_c..20 + total_streams];
+
+    // Parse Stream B title table
+    let mut titles: Vec<&[u8]> = Vec::new();
+    let mut boff = 0usize;
+    while boff < stream_b.len() {
+        let tlen = read_varint(stream_b, &mut boff)? as usize;
+        if boff + tlen > stream_b.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad title entry"));
+        }
+        titles.push(&stream_b[boff..boff + tlen]);
+        boff += tlen;
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut aoff = 0usize;
+    let mut coff = 0usize;
+    let mut doff = 0usize;
+    let mut last_id = 0u64;
+
+    while out.len() < expected_len {
+        if aoff < stream_a.len() {
+            let code = stream_a[aoff];
+            aoff += 1;
+            if code == 0xA1 {
+                let diff = read_varint(stream_a, &mut aoff)?;
+                last_id = last_id.wrapping_add(diff);
+                out.extend_from_slice(last_id.to_string().as_bytes());
+                continue;
+            } else if code == 0xA2 {
+                let tid = read_varint(stream_a, &mut aoff)? as usize;
+                let title = titles
+                    .get(tid)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad title ID"))?;
+                out.extend_from_slice(title);
+                continue;
+            } else if let Some(&(tag, _)) = XML_BOILERPLATE_TAGS.iter().find(|&&(_, c)| c == code) {
+                out.extend_from_slice(tag);
+                continue;
+            }
+        }
+        if coff >= stream_c.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "XML stream C EOF"));
+        }
+        let b = stream_c[coff];
+        coff += 1;
+        if b == 0xFE {
+            let tid = read_varint(stream_c, &mut coff)? as usize;
+            let target = titles
+                .get(tid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad link target"))?;
+            if coff >= stream_c.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad link flag"));
+            }
+            let has_alias = stream_c[coff] != 0;
+            coff += 1;
+            out.extend_from_slice(b"[[");
+            out.extend_from_slice(target);
+            if has_alias {
+                let alen = read_varint(stream_c, &mut coff)? as usize;
+                if coff + alen > stream_c.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad link alias"));
+                }
+                out.push(b'|');
+                out.extend_from_slice(&stream_c[coff..coff + alen]);
+                coff += alen;
+            }
+            out.extend_from_slice(b"]]");
+        } else if b == 0xFF {
+            if doff >= stream_d.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "XML stream D EOF"));
+            }
+            out.push(stream_d[doff]);
+            doff += 1;
+        } else {
+            out.push(b);
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "XML length mismatch"));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// LAYER 2: SEMANTIC VECTOR-QUANTIZED MORPHOLOGICAL WRT
 // ============================================================================
 
 #[inline]
-fn is_wrt_word_start(b: u8) -> bool {
+fn is_vq_word_start(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'<' | b'/' | b'[' | b']')
 }
 
 #[inline]
-fn is_wrt_word_cont(b: u8) -> bool {
+fn is_vq_word_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(b, b'_' | b'>' | b'=' | b':' | b'-' | b'/' | b'[' | b']' | b' ')
 }
 
-fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
+#[inline]
+fn simhash_token_cluster(tok: &[u8], freq: u32) -> u64 {
+    let left_cls = if tok.is_empty() { 0u32 } else { (tok[0] >> 4) as u32 };
+    let right_cls = if tok.is_empty() {
+        0u32
+    } else {
+        (tok[tok.len() - 1] >> 4) as u32
+    };
+    let mut mask = 0u32;
+    for &b in tok {
+        mask |= 1u32 << (b & 31);
+    }
+    let sig = (left_cls << 24) ^ (right_cls << 18) ^ ((tok.len() as u32) << 10) ^ mask;
+    ((sig as u64) << 32) | (u32::MAX - freq) as u64
+}
+
+fn vq_wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
     if input.len() < 1024 {
         return None;
     }
     let sample = &input[..input.len().min(1024 * 1024)];
     let mut freq: HashMap<&[u8], u32> = HashMap::with_capacity(65_536);
     let mut i = 0usize;
-    while i + WRT_MIN_LEN <= sample.len() {
-        if is_wrt_word_start(sample[i]) {
+    while i + VQ_MIN_LEN <= sample.len() {
+        if is_vq_word_start(sample[i]) {
             let start = i;
             i += 1;
-            let limit = (start + WRT_MAX_LEN).min(sample.len());
-            while i < limit && is_wrt_word_cont(sample[i]) {
+            let limit = (start + VQ_MAX_LEN).min(sample.len());
+            while i < limit && is_vq_word_cont(sample[i]) {
                 if sample[i] == b' ' && i - start >= 2 {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            if i - start >= WRT_MIN_LEN {
+            if i - start >= VQ_MIN_LEN {
                 let tok = &sample[start..i];
                 if freq.len() < 131_072 || freq.contains_key(tok) {
                     *freq.entry(tok).or_insert(0) += 1;
@@ -215,38 +545,48 @@ fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    let mut scored: Vec<(isize, &[u8])> = freq
+
+    let mut candidates: Vec<(isize, u32, &[u8])> = freq
         .into_iter()
         .filter_map(|(tok, cnt)| {
             let gain = (cnt as isize) * ((tok.len() as isize) - 2) - ((tok.len() as isize) + 1);
-            (cnt >= 3 && gain > 4).then_some((gain, tok))
+            (cnt >= 3 && gain > 4).then_some((gain, cnt, tok))
         })
         .collect();
-    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
-    scored.truncate(WRT_MAX_TOKENS);
-    if scored.len() < 8 {
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.len().cmp(&a.2.len())));
+    candidates.truncate(VQ_MAX_TOKENS);
+    if candidates.len() < 8 {
         return None;
     }
-    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(scored.len() * 2);
-    for (idx, (_, tok)) in scored.iter().enumerate() {
+
+    // SimHash contextual clustering for adjacent token IDs
+    let mut clustered: Vec<(u64, &[u8])> = candidates
+        .iter()
+        .map(|&(_, cnt, tok)| (simhash_token_cluster(tok, cnt), tok))
+        .collect();
+    clustered.sort_unstable_by_key(|&(key, _)| key);
+
+    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(clustered.len() * 2);
+    for (idx, &(_, tok)) in clustered.iter().enumerate() {
         lookup.insert(tok, idx as u16);
     }
+
     let mut body = Vec::with_capacity(input.len());
     let mut pos = 0usize;
     let mut savings_est: isize = 0;
     while pos < input.len() {
         let b = input[pos];
         if b >= 0x80 {
-            body.push(WRT_ESC_BYTE);
+            body.push(VQ_ESC_BYTE);
             body.push(b);
             savings_est -= 1;
             pos += 1;
             continue;
         }
-        if is_wrt_word_start(b) && pos + WRT_MIN_LEN <= input.len() {
+        if is_vq_word_start(b) && pos + VQ_MIN_LEN <= input.len() {
             let mut end = pos + 1;
-            let limit = (pos + WRT_MAX_LEN).min(input.len());
-            while end < limit && is_wrt_word_cont(input[end]) {
+            let limit = (pos + VQ_MAX_LEN).min(input.len());
+            while end < limit && is_vq_word_cont(input[end]) {
                 if input[end] == b' ' && end - pos >= 2 {
                     end += 1;
                     break;
@@ -255,7 +595,7 @@ fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
             }
             let mut cur_end = end;
             let mut matched = None;
-            while cur_end >= pos + WRT_MIN_LEN {
+            while cur_end >= pos + VQ_MIN_LEN {
                 if let Some(&id) = lookup.get(&input[pos..cur_end]) {
                     matched = Some((id as usize, cur_end - pos));
                     break;
@@ -263,12 +603,12 @@ fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
                 cur_end -= 1;
             }
             if let Some((id_u, mlen)) = matched {
-                if id_u < WRT_TIER1_COUNT {
-                    body.push(WRT_TIER1_BASE + (id_u as u8));
+                if id_u < VQ_TIER1_COUNT {
+                    body.push(VQ_TIER1_BASE + (id_u as u8));
                     savings_est += (mlen as isize) - 1;
                 } else {
-                    let t2 = id_u - WRT_TIER1_COUNT;
-                    body.push(WRT_TIER2_BASE + ((t2 >> 8) as u8));
+                    let t2 = id_u - VQ_TIER1_COUNT;
+                    body.push(VQ_TIER2_BASE + ((t2 >> 8) as u8));
                     body.push((t2 & 0xFF) as u8);
                     savings_est += (mlen as isize) - 2;
                 }
@@ -279,12 +619,14 @@ fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
         body.push(b);
         pos += 1;
     }
+
     if savings_est <= 256 {
         return None;
     }
-    let mut out = Vec::with_capacity(6 + scored.len() * 10 + body.len());
-    out.extend_from_slice(&(scored.len() as u16).to_le_bytes());
-    for (_, tok) in &scored {
+
+    let mut out = Vec::with_capacity(6 + clustered.len() * 10 + body.len());
+    out.extend_from_slice(&(clustered.len() as u16).to_le_bytes());
+    for &(_, tok) in &clustered {
         out.push(tok.len() as u8);
         out.extend_from_slice(tok);
     }
@@ -293,32 +635,32 @@ fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
     (out.len() < input.len()).then_some(out)
 }
 
-fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WRT payload"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty VQ-WRT"));
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
     let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
     for _ in 0..count {
         if off >= data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT dict"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ dict"));
         }
         let len = data[off] as usize;
         off += 1;
         if off + len > data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT token"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ tok"));
         }
         dict.push(&data[off..off + len]);
         off += len;
     }
     if off + 4 > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body len"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ len"));
     }
     let body_len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
     off += 4;
     if off + body_len > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ body"));
     }
     let body = &data[off..off + body_len];
     let mut out = Vec::with_capacity(expected_len);
@@ -328,41 +670,45 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
         if b < 0x80 {
             out.push(b);
             i += 1;
-        } else if b == WRT_ESC_BYTE {
+        } else if b == VQ_ESC_BYTE {
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT escape"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ esc"));
             }
             out.push(body[i]);
             i += 1;
-        } else if b < WRT_TIER2_BASE {
-            let idx = (b - WRT_TIER1_BASE) as usize;
+        } else if b < VQ_TIER2_BASE {
+            let idx = (b - VQ_TIER1_BASE) as usize;
             out.extend_from_slice(
                 dict.get(idx)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier1"))?,
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad VQ tier1"))?,
             );
             i += 1;
         } else if b < 0xFE {
-            let hi = (b - WRT_TIER2_BASE) as usize;
+            let hi = (b - VQ_TIER2_BASE) as usize;
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT tier2"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ tier2"));
             }
-            let idx = WRT_TIER1_COUNT + (hi << 8) + (body[i] as usize);
+            let idx = VQ_TIER1_COUNT + (hi << 8) + (body[i] as usize);
             out.extend_from_slice(
                 dict.get(idx)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier2"))?,
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad VQ tier2"))?,
             );
             i += 1;
         } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved WRT byte"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved VQ byte"));
         }
     }
     if out.len() != expected_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "WRT length mismatch"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "VQ length mismatch"));
     }
     Ok(out)
 }
+
+// ============================================================================
+// LAYER 3: SUFFIX ARRAY BWT + MTF + BIJECTIVE ZERO-RLE
+// ============================================================================
 
 fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
     let n = input.len();
@@ -569,6 +915,10 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
     Ok(out)
 }
 
+// ============================================================================
+// LAYER 4: MULTI-TABLE 32-BIT rANS CODER
+// ============================================================================
+
 #[derive(Clone, Copy)]
 struct RansSymbol {
     start: u32,
@@ -676,12 +1026,12 @@ fn build_cdf_vec(freqs: &[u32]) -> Vec<u32> {
     cdf
 }
 
-fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
+fn multi_table_rans_encode_with_max(symbols: &[u16], max_tables: usize) -> Vec<u8> {
     if symbols.is_empty() {
         return Vec::new();
     }
     let num_subblocks = (symbols.len() + MT_SUBBLOCK_SIZE - 1) / MT_SUBBLOCK_SIZE;
-    let num_tables = MT_NUM_TABLES.min(num_subblocks.max(1));
+    let num_tables = max_tables.min(num_subblocks.max(1));
     let mut table_counts = vec![vec![0u64; MT_ALPHABET_SIZE]; num_tables];
     let mut selectors = vec![0u8; num_subblocks];
     for (sb, sel) in selectors.iter_mut().enumerate() {
@@ -755,7 +1105,7 @@ fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
     out
 }
 
-fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
+fn multi_table_rans_decode_with_max(payload: &[u8], max_tables: usize) -> io::Result<Vec<u16>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
@@ -763,7 +1113,7 @@ fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Short MT header"));
     }
     let num_tables = payload[0] as usize;
-    if num_tables == 0 || num_tables > MT_NUM_TABLES {
+    if num_tables == 0 || num_tables > max_tables {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad MT count"));
     }
     let sym_count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
@@ -826,6 +1176,290 @@ fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
     Ok(out)
 }
 
+fn omega_rans_encode(symbols: &[u16]) -> Vec<u8> {
+    multi_table_rans_encode_with_max(symbols, OMEGA_NUM_TABLES)
+}
+
+fn omega_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
+    multi_table_rans_decode_with_max(payload, OMEGA_NUM_TABLES)
+}
+
+fn compress_omega_max_chunk(raw: &[u8], ultra: bool) -> Option<Vec<u8>> {
+    let (stage1_tag, stage1_data) = if let Some(xml_split) = omega_xml_split(raw) {
+        (3u8, xml_split)
+    } else if is_text_like(raw) {
+        vq_wrt_encode(raw).map_or((0u8, raw.to_vec()), |w| (1u8, w))
+    } else {
+        let ent = shannon_entropy(raw);
+        let delta = delta_encode(raw);
+        if ent > 2.0 && shannon_entropy(&delta) + 0.15 < ent {
+            (2u8, delta)
+        } else {
+            (0u8, raw.to_vec())
+        }
+    };
+
+    let bwt_block_size = if ultra {
+        BWT_BLOCK_SIZE_ULTRA
+    } else {
+        BWT_BLOCK_SIZE_STD
+    };
+    let num_blocks = (stage1_data.len() + bwt_block_size - 1) / bwt_block_size;
+    let mut out = Vec::with_capacity(stage1_data.len() / 2 + 64);
+    out.push(stage1_tag);
+    out.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
+
+    for b_idx in 0..num_blocks {
+        let (s, e) = (
+            b_idx * bwt_block_size,
+            ((b_idx + 1) * bwt_block_size).min(stage1_data.len()),
+        );
+        let block = &stage1_data[s..e];
+        let (bwt_col, primary_idx) = bwt_encode(block);
+        let coded = omega_rans_encode(&mtf_rle0_encode(&bwt_col));
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        out.extend_from_slice(&primary_idx.to_le_bytes());
+        out.extend_from_slice(&(coded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&coded);
+    }
+
+    (out.len() < raw.len()).then_some(out)
+}
+
+fn decompress_omega_max_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u8>> {
+    if payload.len() < 9 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short OMEGA hdr"));
+    }
+    let stage1_tag = payload[0];
+    let stage1_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let num_blocks = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
+    let mut off = 9usize;
+    let mut stage1_data = Vec::with_capacity(stage1_len);
+
+    for _ in 0..num_blocks {
+        if off + 12 > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short OMEGA blk"));
+        }
+        let block_len =
+            u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]])
+                as usize;
+        let primary_idx = u32::from_le_bytes([
+            payload[off + 4],
+            payload[off + 5],
+            payload[off + 6],
+            payload[off + 7],
+        ]);
+        let coded_len = u32::from_le_bytes([
+            payload[off + 8],
+            payload[off + 9],
+            payload[off + 10],
+            payload[off + 11],
+        ]) as usize;
+        off += 12;
+        if off + coded_len > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short OMEGA payload"));
+        }
+        let rle = omega_rans_decode(&payload[off..off + coded_len])?;
+        off += coded_len;
+        let bwt_col = mtf_rle0_decode(&rle, block_len)?;
+        stage1_data.extend_from_slice(&bwt_decode(&bwt_col, primary_idx)?);
+    }
+
+    if stage1_data.len() != stage1_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "OMEGA stage1 len"));
+    }
+    match stage1_tag {
+        0 => Ok(stage1_data),
+        1 => vq_wrt_decode(&stage1_data, orig_len),
+        2 => Ok(delta_decode(&stage1_data)),
+        3 => omega_xml_reconstruct(&stage1_data, orig_len),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Bad OMEGA tag")),
+    }
+}
+
+// ============================================================================
+// BACKWARD-COMPATIBLE FLAG 7 (BWT_WRT) & LEGACY DECODERS (0..=6)
+// ============================================================================
+
+fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 1024 {
+        return None;
+    }
+    let sample = &input[..input.len().min(1024 * 1024)];
+    let mut freq: HashMap<&[u8], u32> = HashMap::with_capacity(65_536);
+    let mut i = 0usize;
+    while i + WRT_MIN_LEN <= sample.len() {
+        if is_vq_word_start(sample[i]) {
+            let start = i;
+            i += 1;
+            let limit = (start + WRT_MAX_LEN).min(sample.len());
+            while i < limit && is_vq_word_cont(sample[i]) {
+                if sample[i] == b' ' && i - start >= 2 {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if i - start >= WRT_MIN_LEN {
+                let tok = &sample[start..i];
+                if freq.len() < 131_072 || freq.contains_key(tok) {
+                    *freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut scored: Vec<(isize, &[u8])> = freq
+        .into_iter()
+        .filter_map(|(tok, cnt)| {
+            let gain = (cnt as isize) * ((tok.len() as isize) - 2) - ((tok.len() as isize) + 1);
+            (cnt >= 3 && gain > 4).then_some((gain, tok))
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
+    scored.truncate(WRT_MAX_TOKENS);
+    if scored.len() < 8 {
+        return None;
+    }
+    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(scored.len() * 2);
+    for (idx, (_, tok)) in scored.iter().enumerate() {
+        lookup.insert(tok, idx as u16);
+    }
+    let mut body = Vec::with_capacity(input.len());
+    let mut pos = 0usize;
+    let mut savings_est: isize = 0;
+    while pos < input.len() {
+        let b = input[pos];
+        if b >= 0x80 {
+            body.push(WRT_ESC_BYTE);
+            body.push(b);
+            savings_est -= 1;
+            pos += 1;
+            continue;
+        }
+        if is_vq_word_start(b) && pos + WRT_MIN_LEN <= input.len() {
+            let mut end = pos + 1;
+            let limit = (pos + WRT_MAX_LEN).min(input.len());
+            while end < limit && is_vq_word_cont(input[end]) {
+                if input[end] == b' ' && end - pos >= 2 {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let mut cur_end = end;
+            let mut matched = None;
+            while cur_end >= pos + WRT_MIN_LEN {
+                if let Some(&id) = lookup.get(&input[pos..cur_end]) {
+                    matched = Some((id as usize, cur_end - pos));
+                    break;
+                }
+                cur_end -= 1;
+            }
+            if let Some((id_u, mlen)) = matched {
+                if id_u < WRT_TIER1_COUNT {
+                    body.push(WRT_TIER1_BASE + (id_u as u8));
+                    savings_est += (mlen as isize) - 1;
+                } else {
+                    let t2 = id_u - WRT_TIER1_COUNT;
+                    body.push(WRT_TIER2_BASE + ((t2 >> 8) as u8));
+                    body.push((t2 & 0xFF) as u8);
+                    savings_est += (mlen as isize) - 2;
+                }
+                pos += mlen;
+                continue;
+            }
+        }
+        body.push(b);
+        pos += 1;
+    }
+    if savings_est <= 256 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(6 + scored.len() * 10 + body.len());
+    out.extend_from_slice(&(scored.len() as u16).to_le_bytes());
+    for (_, tok) in &scored {
+        out.push(tok.len() as u8);
+        out.extend_from_slice(tok);
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    (out.len() < input.len()).then_some(out)
+}
+
+fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if data.len() < 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WRT payload"));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let mut off = 2usize;
+    let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off >= data.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT dict"));
+        }
+        let len = data[off] as usize;
+        off += 1;
+        if off + len > data.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT token"));
+        }
+        dict.push(&data[off..off + len]);
+        off += len;
+    }
+    if off + 4 > data.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body len"));
+    }
+    let body_len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+    off += 4;
+    if off + body_len > data.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body"));
+    }
+    let body = &data[off..off + body_len];
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b < 0x80 {
+            out.push(b);
+            i += 1;
+        } else if b == WRT_ESC_BYTE {
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT escape"));
+            }
+            out.push(body[i]);
+            i += 1;
+        } else if b < WRT_TIER2_BASE {
+            let idx = (b - WRT_TIER1_BASE) as usize;
+            out.extend_from_slice(
+                dict.get(idx)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier1"))?,
+            );
+            i += 1;
+        } else if b < 0xFE {
+            let hi = (b - WRT_TIER2_BASE) as usize;
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT tier2"));
+            }
+            let idx = WRT_TIER1_COUNT + (hi << 8) + (body[i] as usize);
+            out.extend_from_slice(
+                dict.get(idx)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier2"))?,
+            );
+            i += 1;
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved WRT byte"));
+        }
+    }
+    if out.len() != expected_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "WRT length mismatch"));
+    }
+    Ok(out)
+}
+
 fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
     let (stage1_tag, stage1_data) = if is_text_like(raw) {
         wrt_encode(raw).map_or((0u8, raw.to_vec()), |w| (1u8, w))
@@ -838,19 +1472,19 @@ fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
             (0u8, raw.to_vec())
         }
     };
-    let num_blocks = (stage1_data.len() + BWT_BLOCK_SIZE - 1) / BWT_BLOCK_SIZE;
+    let num_blocks = (stage1_data.len() + BWT_BLOCK_SIZE_STD - 1) / BWT_BLOCK_SIZE_STD;
     let mut out = Vec::with_capacity(stage1_data.len() / 2 + 64);
     out.push(stage1_tag);
     out.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
     out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
     for b_idx in 0..num_blocks {
         let (s, e) = (
-            b_idx * BWT_BLOCK_SIZE,
-            ((b_idx + 1) * BWT_BLOCK_SIZE).min(stage1_data.len()),
+            b_idx * BWT_BLOCK_SIZE_STD,
+            ((b_idx + 1) * BWT_BLOCK_SIZE_STD).min(stage1_data.len()),
         );
         let block = &stage1_data[s..e];
         let (bwt_col, primary_idx) = bwt_encode(block);
-        let coded = multi_table_rans_encode(&mtf_rle0_encode(&bwt_col));
+        let coded = multi_table_rans_encode_with_max(&mtf_rle0_encode(&bwt_col), BWT_NUM_TABLES);
         out.extend_from_slice(&(block.len() as u32).to_le_bytes());
         out.extend_from_slice(&primary_idx.to_le_bytes());
         out.extend_from_slice(&(coded.len() as u32).to_le_bytes());
@@ -891,7 +1525,7 @@ fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u
         if off + coded_len > payload.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT payload"));
         }
-        let rle = multi_table_rans_decode(&payload[off..off + coded_len])?;
+        let rle = multi_table_rans_decode_with_max(&payload[off..off + coded_len], BWT_NUM_TABLES)?;
         off += coded_len;
         let bwt_col = mtf_rle0_decode(&rle, block_len)?;
         stage1_data.extend_from_slice(&bwt_decode(&bwt_col, primary_idx)?);
@@ -906,10 +1540,6 @@ fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Bad stage1 tag")),
     }
 }
-
-// ============================================================================
-// LEGACY ENCODERS/DECODERS & LZ77+rANS
-// ============================================================================
 
 fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected_len);
@@ -1435,7 +2065,7 @@ fn entropy_decode_bytes(
 }
 
 // ============================================================================
-// CHUNK COMPRESSOR / DECOMPRESSOR (FLAG_BWT_WRT = 7 DEFAULT)
+// CHUNK COMPRESSOR / DECOMPRESSOR (FLAG_OMEGA_MAX = 8 DEFAULT)
 // ============================================================================
 
 struct CompressedChunk {
@@ -1512,6 +2142,15 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
         }
     }
 
+    if let Some(payload) = compress_omega_max_chunk(raw, ultra) {
+        return CompressedChunk {
+            flags: FLAG_OMEGA_MAX,
+            orig_len,
+            crc,
+            payload,
+        };
+    }
+
     if let Some(payload) = compress_bwt_wrt_chunk(raw) {
         return CompressedChunk {
             flags: FLAG_BWT_WRT,
@@ -1560,6 +2199,9 @@ fn decompress_chunk(
                 ));
             }
             payload.to_vec()
+        }
+        FLAG_OMEGA_MAX => {
+            decompress_omega_max_chunk(payload, orig_len).map_err(|e| corrupt_err("OMEGA_MAX", e))?
         }
         FLAG_BWT_WRT => {
             decompress_bwt_wrt_chunk(payload, orig_len).map_err(|e| corrupt_err("BWT_WRT", e))?
