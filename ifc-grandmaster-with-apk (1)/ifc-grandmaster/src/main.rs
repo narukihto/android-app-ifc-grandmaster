@@ -164,6 +164,13 @@ fn is_text_like(data: &[u8]) -> bool {
     (printable as f64) / (sample_len as f64) >= 0.85 && markup >= 8
 }
 
+fn corrupt_err(stage: &str, e: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("corrupted {} stream (integrity check failed): {}", stage, e),
+    )
+}
+
 // ============================================================================
 // STAGE 1: WRT, STAGE 2: BWT, STAGE 3: MTF+RLE0, STAGE 4: MULTI-TABLE rANS
 // ============================================================================
@@ -1505,7 +1512,6 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
         }
     }
 
-    // Primary default pipeline for text/compressible & --ultra: FLAG_BWT_WRT = 7
     if let Some(payload) = compress_bwt_wrt_chunk(raw) {
         return CompressedChunk {
             flags: FLAG_BWT_WRT,
@@ -1548,32 +1554,59 @@ fn decompress_chunk(
     let raw = match flags {
         FLAG_STORE => {
             if payload.len() != orig_len {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "STORE len"));
+                return Err(corrupt_err(
+                    "STORE",
+                    io::Error::new(io::ErrorKind::InvalidData, "STORE len"),
+                ));
             }
             payload.to_vec()
         }
-        FLAG_BWT_WRT => decompress_bwt_wrt_chunk(payload, orig_len)?,
+        FLAG_BWT_WRT => {
+            decompress_bwt_wrt_chunk(payload, orig_len).map_err(|e| corrupt_err("BWT_WRT", e))?
+        }
         FLAG_HYBRID_FAST => {
+            if payload.len() < 5 {
+                return Err(corrupt_err(
+                    "HYBRID_FAST",
+                    io::Error::new(io::ErrorKind::InvalidData, "Short HF hdr"),
+                ));
+            }
             let mode_tag = payload[0];
             let stage1_len =
                 u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-            let stage1_data = decode_hybrid_fast_payload(&payload[5..], stage1_len)?;
+            let stage1_data = decode_hybrid_fast_payload(&payload[5..], stage1_len)
+                .map_err(|e| corrupt_err("HYBRID_FAST", e))?;
             match mode_tag {
                 0 => stage1_data,
-                1 => fast_word_decode(&stage1_data, orig_len)?,
+                1 => fast_word_decode(&stage1_data, orig_len)
+                    .map_err(|e| corrupt_err("WORD_FAST", e))?,
                 2 => delta_decode(&stage1_data),
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad HF tag")),
+                _ => {
+                    return Err(corrupt_err(
+                        "HYBRID_FAST",
+                        io::Error::new(io::ErrorKind::InvalidData, "Bad HF tag"),
+                    ))
+                }
             }
         }
         FLAG_TEXT_FOLD => {
+            if payload.len() < 5 {
+                return Err(corrupt_err(
+                    "TEXT_FOLD",
+                    io::Error::new(io::ErrorKind::InvalidData, "Short fold hdr"),
+                ));
+            }
             let folded_len =
                 u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-            text_fold_decode(
-                &decode_hybrid_fast_payload(&payload[5..], folded_len)?,
-                orig_len,
-            )?
+            let folded = decode_hybrid_fast_payload(&payload[5..], folded_len)
+                .map_err(|e| corrupt_err("TEXT_FOLD", e))?;
+            text_fold_decode(&folded, orig_len).map_err(|e| corrupt_err("TEXT_FOLD", e))?
         }
-        FLAG_DELTA => delta_decode(&decode_hybrid_fast_payload(payload, orig_len)?),
+        FLAG_DELTA => {
+            let d = decode_hybrid_fast_payload(payload, orig_len)
+                .map_err(|e| corrupt_err("DELTA", e))?;
+            delta_decode(&d)
+        }
         FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
         FLAG_DICT_CM => {
             let d_len =
@@ -1581,14 +1614,16 @@ fn decompress_chunk(
             dyn_dict_decode(
                 &entropy_decode_bytes(&payload[4..], d_len, model, matcher),
                 orig_len,
-            )?
+            )
+            .map_err(|e| corrupt_err("DICT_CM", e))?
         }
         FLAG_ZLIB_UNWRAP => {
             let sub_fmt = payload[0];
             let unw_len =
                 u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
             let unwrapped = if sub_fmt == 1 {
-                decode_hybrid_fast_payload(&payload[5..], unw_len)?
+                decode_hybrid_fast_payload(&payload[5..], unw_len)
+                    .map_err(|e| corrupt_err("ZLIB_UNWRAP", e))?
             } else {
                 entropy_decode_bytes(
                     &payload[4..],
@@ -1597,9 +1632,15 @@ fn decompress_chunk(
                     matcher,
                 )
             };
-            deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len)?
+            deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len)
+                .map_err(|e| corrupt_err("ZLIB_UNWRAP", e))?
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad flag")),
+        _ => {
+            return Err(corrupt_err(
+                "HEADER",
+                io::Error::new(io::ErrorKind::InvalidData, "Bad flag"),
+            ))
+        }
     };
     if crc32(&raw) != expected_crc {
         return Err(io::Error::new(
