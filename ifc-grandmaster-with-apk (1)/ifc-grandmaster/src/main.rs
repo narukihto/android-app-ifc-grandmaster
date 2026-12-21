@@ -21,6 +21,7 @@ const FLAG_STORE: u8 = 0;
 const FLAG_TEXT_FOLD: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const FLAG_ZLIB_UNWRAP: u8 = 3;
+const FLAG_RAW_CM: u8 = 4;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -1049,7 +1050,7 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         if folded.len() < raw.len() {
             (FLAG_TEXT_FOLD, folded)
         } else {
-            (FLAG_STORE, raw.to_vec())
+            (FLAG_RAW_CM, raw.to_vec())
         }
     } else {
         let delta = delta_encode(raw);
@@ -1057,7 +1058,7 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         if ent > 2.0 && delta_ent + 0.15 < ent {
             (FLAG_DELTA, delta)
         } else {
-            (FLAG_STORE, raw.to_vec())
+            (FLAG_RAW_CM, raw.to_vec())
         }
     };
 
@@ -1131,6 +1132,7 @@ fn decompress_chunk(
             let delta = entropy_decode_bytes(payload, orig_len, model, matcher);
             delta_decode(&delta)
         }
+        FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
         FLAG_ZLIB_UNWRAP => {
             if payload.len() < 4 {
                 return Err(io::Error::new(
