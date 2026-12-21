@@ -253,6 +253,7 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val pb = ProcessBuilder(args)
+                pb.environment()["TMPDIR"] = cacheDir.absolutePath
                 pb.redirectErrorStream(true)
                 val proc = pb.start()
                 BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
