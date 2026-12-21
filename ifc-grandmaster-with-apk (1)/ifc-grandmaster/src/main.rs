@@ -2460,11 +2460,10 @@ fn compress_chunk(
         }
     }
 
-    // 2. Numeric / Binary patterns -> DELTA + HYBRID_FAST (if smaller than raw)
+    // 2. Numeric / Binary patterns -> DELTA + HYBRID_FAST (or direct Order-1 rANS fallback)
     if !is_text_like(raw) {
         let delta = delta_encode(raw);
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
-        drop(delta);
         if coded.len() < raw.len() {
             return CompressedChunk {
                 flags: FLAG_DELTA,
@@ -2474,6 +2473,20 @@ fn compress_chunk(
             };
         }
         drop(coded);
+
+        let delta_rans = encode_order1_rans(&delta);
+        drop(delta);
+        if delta_rans.len() < raw.len() {
+            let mut p = Vec::with_capacity(4 + delta_rans.len());
+            p.extend_from_slice(b"DLTR");
+            p.extend_from_slice(&delta_rans);
+            return CompressedChunk {
+                flags: FLAG_DELTA,
+                orig_len,
+                crc,
+                payload: p,
+            };
+        }
     }
 
     // 3. Fallback -> HYBRID_FAST
@@ -2565,8 +2578,13 @@ fn decompress_chunk(
             text_fold_decode(&folded, orig_len).map_err(|e| corrupt_err("TEXT_FOLD", e))?
         }
         FLAG_DELTA => {
-            let d = decode_hybrid_fast_payload(payload, orig_len)
-                .map_err(|e| corrupt_err("DELTA", e))?;
+            let d = if payload.starts_with(b"DLTR") {
+                decode_order1_rans(&payload[4..], orig_len)
+                    .map_err(|e| corrupt_err("DELTA_RANS", e))?
+            } else {
+                decode_hybrid_fast_payload(payload, orig_len)
+                    .map_err(|e| corrupt_err("DELTA", e))?
+            };
             delta_decode(&d)
         }
         FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
