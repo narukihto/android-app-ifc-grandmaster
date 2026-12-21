@@ -686,6 +686,7 @@ pub fn unwrap_zlib_chunk(raw: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 0usize;
     let mut gap_start = 0usize;
     let mut found_streams = 0usize;
+    let mut total_zlib_bytes = 0usize;
 
     while pos + 8 <= raw.len() {
         if raw[pos] == 0x78 && matches!(raw[pos + 1], 0x01 | 0x5E | 0x9C | 0xDA) {
@@ -715,6 +716,7 @@ pub fn unwrap_zlib_chunk(raw: &[u8]) -> Option<Vec<u8>> {
 
                             pos += parsed.consumed;
                             gap_start = pos;
+                            total_zlib_bytes += parsed.consumed;
                             found_streams += 1;
                             continue;
                         }
@@ -725,7 +727,9 @@ pub fn unwrap_zlib_chunk(raw: &[u8]) -> Option<Vec<u8>> {
         pos += 1;
     }
 
-    if found_streams == 0 {
+    // Avoid wasting CPU running the 12-model mixer on mostly-JPEG/image gap bytes
+    // (For small synthetic PDFs, allow unwrap if total chunk <= 16 KB)
+    if found_streams == 0 || (raw.len() > 16_384 && total_zlib_bytes * 2 < raw.len()) {
         return None;
     }
 
