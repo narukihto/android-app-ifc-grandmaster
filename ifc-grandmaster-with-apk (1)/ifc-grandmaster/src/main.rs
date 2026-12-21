@@ -21,6 +21,7 @@ const FLAG_STORE: u8 = 0;
 const FLAG_TEXT_FOLD: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const FLAG_ZLIB_UNWRAP: u8 = 3;
+#[allow(dead_code)]
 const FLAG_RAW_CM: u8 = 4;
 const FLAG_DICT_CM: u8 = 5;
 const FLAG_HYBRID_FAST: u8 = 6;
@@ -201,6 +202,7 @@ fn is_text_like(data: &[u8]) -> bool {
     ratio >= 0.85 && markup_hints >= 8
 }
 
+#[allow(dead_code)]
 fn text_fold_encode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
@@ -575,9 +577,12 @@ fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
 // ============================================================================
 
 const DYN_DICT_TIER1: usize = 127;
+#[allow(dead_code)]
 const DYN_DICT_TIER2: usize = 2048;
+#[allow(dead_code)]
 const DYN_DICT_MAX_TOKENS: usize = DYN_DICT_TIER1 + DYN_DICT_TIER2;
 
+#[allow(dead_code)]
 fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
     let mut freq: HashMap<&[u8], u32> = HashMap::new();
     let sample_len = input.len().min(512 * 1024);
@@ -920,8 +925,9 @@ struct Order1RansModel {
 
 impl Order1RansModel {
     fn new() -> Self {
-        let freqs = vec![[1u32; 256]; 256];
-        let totals = [256u32; 256];
+        let base_freq = RANS_SCALE / 256; // 16 * 256 = 4096 == RANS_SCALE
+        let freqs = vec![[base_freq; 256]; 256];
+        let totals = [RANS_SCALE; 256];
         let mut cdf = vec![[0u32; 257]; 256];
         for ctx in 0..256 {
             let mut acc = 0u32;
@@ -1236,13 +1242,16 @@ fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result
             let d_off = mi * 4;
             let mlen = u16::from_le_bytes([lens_bytes[l_off], lens_bytes[l_off + 1]]) as usize
                 + LZ_MIN_MATCH;
-            let dist = u32::from_le_bytes([
+            let dist = (u32::from_le_bytes([
                 dists_bytes[d_off],
                 dists_bytes[d_off + 1],
                 dists_bytes[d_off + 2],
                 dists_bytes[d_off + 3],
-            ]) as usize
-                + 1;
+            ]) as usize)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "HYBRID_FAST distance overflow")
+                })?;
             mi += 1;
 
             if dist == 0 || dist > out.len() {
