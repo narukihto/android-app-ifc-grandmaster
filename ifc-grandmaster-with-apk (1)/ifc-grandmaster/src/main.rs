@@ -1338,43 +1338,6 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn fast_word_encode(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 128 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut savings = 0isize;
-    while i < input.len() {
-        let mut matched = false;
-        for (idx, tok) in TEXT_TOKENS.iter().enumerate() {
-            if idx < 127 && tok.len() >= 3 && input[i..].starts_with(tok) {
-                out.push(ESCAPE_BYTE);
-                out.push((idx as u8) + 1);
-                i += tok.len();
-                savings += (tok.len() as isize) - 2;
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            if input[i] == ESCAPE_BYTE {
-                out.push(ESCAPE_BYTE);
-                out.push(0);
-                savings -= 1;
-            } else {
-                out.push(input[i]);
-            }
-            i += 1;
-        }
-    }
-    if savings > 32 && out.len() < input.len() {
-        Some(out)
-    } else {
-        None
-    }
-}
-
 fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
         return Err(io::Error::new(
@@ -2590,6 +2553,14 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
                     payload: coded,
                 };
             }
+            if let Some(bwt_payload) = compress_bwt_wrt_chunk(raw) {
+                return CompressedChunk {
+                    flags: FLAG_BWT_WRT,
+                    orig_len,
+                    crc,
+                    payload: bwt_payload,
+                };
+            }
         }
     }
 
@@ -2617,24 +2588,8 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
         }
     }
 
-    // 2. Repetitive structured text -> FLAG_HYBRID_FAST (6) or FLAG_TEXT_FOLD (1)
+    // 2. Repetitive structured text -> FLAG_TEXT_FOLD (1) (safe round-trip)
     if is_text_like(raw) {
-        if let Some(word_payload) = fast_word_encode(raw) {
-            let stream = lz.compress_lz77(&word_payload);
-            let coded = encode_hybrid_fast_payload(&stream);
-            let mut p = Vec::with_capacity(5 + coded.len());
-            p.push(1u8);
-            p.extend_from_slice(&(word_payload.len() as u32).to_le_bytes());
-            p.extend_from_slice(&coded);
-            if p.len() < raw.len() {
-                return CompressedChunk {
-                    flags: FLAG_HYBRID_FAST,
-                    orig_len,
-                    crc,
-                    payload: p,
-                };
-            }
-        }
         if let Some(folded) = text_fold_encode(raw) {
             let stream = lz.compress_lz77(&folded);
             let coded = encode_hybrid_fast_payload(&stream);
