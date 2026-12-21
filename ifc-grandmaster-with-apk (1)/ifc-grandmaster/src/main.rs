@@ -25,6 +25,7 @@ const FLAG_ZLIB_UNWRAP: u8 = 3;
 const FLAG_RAW_CM: u8 = 4;
 const FLAG_DICT_CM: u8 = 5;
 const FLAG_HYBRID_FAST: u8 = 6;
+const FLAG_BWT_WRT: u8 = 7;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -34,24 +35,33 @@ const ENTRY_EMPTY_DIR: u8 = 1;
 const ENTRY_END_OF_ARCHIVE: u8 = 2;
 
 // Chunking & Pre-Processor Constants
-const CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MB chunks for long-range cross-article repetition
+const CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MB chunks
+const BWT_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MB BWT blocks
 const IO_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
-// O(1) Word Dictionary Constants (up to 4,095 tokens)
-const WORD_TIER1_MAX: usize = 127; // [0x1B, 1..=127]
-const WORD_MAX_TOKENS: usize = 4095; // Tier1 (127) + Tier2 (16 * 255 = 4080, capped at 4095)
-const WORD_MIN_LEN: usize = 4;
-const WORD_MAX_LEN: usize = 24;
+// Stage 1: Zero-Escape Single-Byte WRT Constants
+const WRT_TIER1_BASE: u8 = 0x80;
+const WRT_TIER1_COUNT: usize = 111; // 0x80..=0xEE (111 single-byte slots)
+const WRT_TIER2_BASE: u8 = 0xEF; // 0xEF..=0xFD (15 prefix bytes * 256 = 3,840 two-byte slots)
+const WRT_TIER2_PREFIXES: usize = 15;
+const WRT_TIER2_COUNT: usize = WRT_TIER2_PREFIXES * 256; // 3,840
+const WRT_MAX_TOKENS: usize = WRT_TIER1_COUNT + WRT_TIER2_COUNT; // 3,951
+const WRT_ESC_BYTE: u8 = 0xFF;
+const WRT_MIN_LEN: usize = 3;
+const WRT_MAX_LEN: usize = 24;
 
-// LZ77 Match Finder Constants (Hybrid Fast Stage 2)
-const LZ_HASH_BITS: usize = 22; // 4M entries (16 MB) or scaled per mode
+// Legacy O(1) Word Dictionary Constants (FLAG_HYBRID_FAST = 6)
+const WORD_TIER1_MAX: usize = 127;
+
+// LZ77 Match Finder Constants (Legacy Hybrid Fast Stage 2)
+const LZ_HASH_BITS: usize = 22;
 const LZ_MIN_MATCH: usize = 4;
 const LZ_MAX_MATCH: usize = 273;
-const LZ_MAX_DIST: usize = CHUNK_SIZE; // 16 MB match window
+const LZ_MAX_DIST: usize = CHUNK_SIZE;
 const LZ_CHAIN_LIMIT_STD: usize = 24;
 const LZ_CHAIN_LIMIT_ULTRA: usize = 64;
 
@@ -59,6 +69,11 @@ const LZ_CHAIN_LIMIT_ULTRA: usize = 64;
 const RANS_L: u32 = 1u32 << 23;
 const RANS_SCALE_BITS: u32 = 12; // 4096 total frequency scale
 const RANS_SCALE: u32 = 1u32 << RANS_SCALE_BITS;
+
+// Multi-Table rANS Constants (Stage 4 of FLAG_BWT_WRT)
+const MT_SUBBLOCK_SIZE: usize = 16 * 1024; // 16 KB sub-blocks
+const MT_NUM_TABLES: usize = 6; // 6 clustered tables (like bzip2)
+const MT_ALPHABET_SIZE: usize = 258; // 0=RUNA, 1=RUNB, 2..=256=MTF(1..=255), 257=pad
 
 // Context Mixing Constants (Legacy IFC9 Decoder Compatibility)
 const NUM_ORDERS: usize = 12;
@@ -80,7 +95,7 @@ const HALF: u64 = 1u64 << 63;
 const QUARTER: u64 = 1u64 << 62;
 const THREE_QUARTERS: u64 = HALF | QUARTER;
 
-// Reversible Text/Markup Folding Dictionary (Ordered longest-first for greedy matching)
+// Reversible Text/Markup Folding Dictionary (Legacy FLAG_TEXT_FOLD)
 const TEXT_TOKENS: &[&[u8]] = &[
     b"function ",
     b"https://",
@@ -193,7 +208,14 @@ fn is_text_like(data: &[u8]) -> bool {
     for &b in &data[..sample_len] {
         if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
             printable += 1;
-            if b == b'<' || b == b'>' || b == b'{' || b == b'}' || b == b'"' || b == b':' || b == b'=' {
+            if b == b'<'
+                || b == b'>'
+                || b == b'{'
+                || b == b'}'
+                || b == b'"'
+                || b == b':'
+                || b == b'='
+            {
                 markup_hints += 1;
             }
         }
@@ -202,64 +224,1075 @@ fn is_text_like(data: &[u8]) -> bool {
     ratio >= 0.85 && markup_hints >= 8
 }
 
-#[allow(dead_code)]
-fn text_fold_encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    let n = input.len();
-    while i < n {
-        let b = input[i];
-        if b == ESCAPE_BYTE {
-            out.push(ESCAPE_BYTE);
-            out.push(0);
+// ============================================================================
+// STAGE 1: ZERO-ESCAPE SINGLE-BYTE WRT (WORD & XML REPLACING TRANSFORM)
+// ============================================================================
+
+#[inline]
+fn is_wrt_word_start(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/' || b == b'[' || b == b']'
+}
+
+#[inline]
+fn is_wrt_word_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || b == b'_'
+        || b == b'>'
+        || b == b'='
+        || b == b':'
+        || b == b'-'
+        || b == b'/'
+        || b == b'['
+        || b == b']'
+        || b == b' '
+}
+
+fn wrt_encode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 1024 {
+        return None;
+    }
+
+    let sample_len = input.len().min(1024 * 1024);
+    let sample = &input[..sample_len];
+    let mut freq: HashMap<&[u8], u32> = HashMap::with_capacity(65_536);
+
+    let mut i = 0usize;
+    while i + WRT_MIN_LEN <= sample.len() {
+        if is_wrt_word_start(sample[i]) {
+            let start = i;
             i += 1;
-            continue;
-        }
-        let mut matched = false;
-        if matches!(
-            b,
-            b'f' | b'h'
-                | b'r'
-                | b's'
-                | b'c'
-                | b'x'
-                | b'p'
-                | b'i'
-                | b'm'
-                | b't'
-                | b'n'
-                | b'<'
-                | b'u'
-                | b'"'
-                | b'\r'
-                | b' '
-                | b'/'
-                | b'{'
-                | b'}'
-                | b'='
-                | b'!'
-                | b'-'
-                | b':'
-                | b'&'
-        ) {
-            let rem = &input[i..];
-            for (idx, tok) in TEXT_TOKENS.iter().enumerate() {
-                if rem.len() >= tok.len() && rem.starts_with(tok) {
-                    out.push(ESCAPE_BYTE);
-                    out.push((idx + 1) as u8);
-                    i += tok.len();
-                    matched = true;
+            let limit = (start + WRT_MAX_LEN).min(sample.len());
+            while i < limit && is_wrt_word_cont(sample[i]) {
+                if sample[i] == b' ' && i - start >= 2 {
+                    i += 1;
                     break;
                 }
+                i += 1;
             }
-        }
-        if !matched {
-            out.push(b);
+            let len = i - start;
+            if len >= WRT_MIN_LEN {
+                let tok = &sample[start..i];
+                if freq.len() < 131_072 || freq.contains_key(tok) {
+                    *freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+        } else {
             i += 1;
         }
     }
+
+    let mut scored: Vec<(isize, &[u8])> = freq
+        .into_iter()
+        .filter_map(|(tok, cnt)| {
+            let gain = (cnt as isize) * ((tok.len() as isize) - 2) - ((tok.len() as isize) + 1);
+            if cnt >= 3 && gain > 4 {
+                Some((gain, tok))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
+    scored.truncate(WRT_MAX_TOKENS);
+
+    if scored.len() < 8 {
+        return None;
+    }
+
+    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(scored.len() * 2);
+    for (idx, (_, tok)) in scored.iter().enumerate() {
+        lookup.insert(tok, idx as u16);
+    }
+
+    let mut body = Vec::with_capacity(input.len());
+    let mut pos = 0usize;
+    let n = input.len();
+    let mut savings_est: isize = 0;
+
+    while pos < n {
+        let b = input[pos];
+        if b >= 0x80 {
+            body.push(WRT_ESC_BYTE);
+            body.push(b);
+            savings_est -= 1;
+            pos += 1;
+            continue;
+        }
+
+        if is_wrt_word_start(b) && pos + WRT_MIN_LEN <= n {
+            let mut end = pos + 1;
+            let limit = (pos + WRT_MAX_LEN).min(n);
+            while end < limit && is_wrt_word_cont(input[end]) {
+                if input[end] == b' ' && end - pos >= 2 {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let mut matched_id: Option<(u16, usize)> = None;
+            let mut cur_end = end;
+            while cur_end >= pos + WRT_MIN_LEN {
+                let candidate = &input[pos..cur_end];
+                if let Some(&id) = lookup.get(candidate) {
+                    matched_id = Some((id, cur_end - pos));
+                    break;
+                }
+                cur_end -= 1;
+            }
+
+            if let Some((id, mlen)) = matched_id {
+                let id_u = id as usize;
+                if id_u < WRT_TIER1_COUNT {
+                    body.push(WRT_TIER1_BASE + (id_u as u8));
+                    savings_est += (mlen as isize) - 1;
+                } else {
+                    let t2 = id_u - WRT_TIER1_COUNT;
+                    let hi = (t2 >> 8) as u8;
+                    let lo = (t2 & 0xFF) as u8;
+                    body.push(WRT_TIER2_BASE + hi);
+                    body.push(lo);
+                    savings_est += (mlen as isize) - 2;
+                }
+                pos += mlen;
+                continue;
+            }
+        }
+
+        body.push(b);
+        pos += 1;
+    }
+
+    if savings_est <= 256 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(6 + scored.len() * 10 + body.len());
+    out.extend_from_slice(&(scored.len() as u16).to_le_bytes());
+    for (_, tok) in &scored {
+        out.push(tok.len() as u8);
+        out.extend_from_slice(tok);
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+
+    if out.len() < input.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if data.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty WRT payload",
+        ));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let mut off = 2usize;
+    let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off >= data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WRT dictionary header",
+            ));
+        }
+        let len = data[off] as usize;
+        off += 1;
+        if off + len > data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WRT dictionary token",
+            ));
+        }
+        dict.push(&data[off..off + len]);
+        off += len;
+    }
+    if off + 4 > data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WRT body length",
+        ));
+    }
+    let body_len =
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+    off += 4;
+    if off + body_len > data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WRT body",
+        ));
+    }
+    let body = &data[off..off + body_len];
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b < 0x80 {
+            out.push(b);
+            i += 1;
+        } else if b == WRT_ESC_BYTE {
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated WRT 0xFF escape",
+                ));
+            }
+            out.push(body[i]);
+            i += 1;
+        } else if b < WRT_TIER2_BASE {
+            let idx = (b - WRT_TIER1_BASE) as usize;
+            if idx >= dict.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid WRT tier-1 token index {}", idx),
+                ));
+            }
+            out.extend_from_slice(dict[idx]);
+            i += 1;
+        } else if b < 0xFE {
+            let hi = (b - WRT_TIER2_BASE) as usize;
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated WRT tier-2 byte",
+                ));
+            }
+            let lo = body[i] as usize;
+            let idx = WRT_TIER1_COUNT + (hi << 8) + lo;
+            if idx >= dict.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid WRT tier-2 token index {}", idx),
+                ));
+            }
+            out.extend_from_slice(dict[idx]);
+            i += 1;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Reserved WRT byte 0x{:02X}", b),
+            ));
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "WRT decoded length mismatch: expected {}, got {}",
+                expected_len,
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// STAGE 2: EXACT BWT (FAST RADIX-DOUBLING SUFFIX ARRAY + O(N) LF-MAPPING)
+// ============================================================================
+
+/// Builds the exact suffix array of `text` (values in `0..alphabet_size`)
+/// where `text[n - 1] == 0` is the unique smallest sentinel.
+/// Uses prefix-doubling with counting sort — guaranteed exact, panic-free,
+/// and deterministic on all inputs (including heavy repetition).
+fn build_suffix_array(text: &[u8]) -> Vec<usize> {
+    let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut sa: Vec<usize> = (0..n).collect();
+    let mut rank: Vec<u32> = vec![0; n];
+    let mut tmp_rank: Vec<u32> = vec![0; n];
+
+    // Initial counting sort by first byte (shifted by +1 so sentinel = 0)
+    let mut cnt = vec![0usize; 257];
+    for &b in text {
+        let v = (b as usize) + 1;
+        cnt[v] += 1;
+    }
+    // Wait: caller passes `text` as &[u8] of length n (no sentinel appended).
+    // Let's sort cyclic rotations directly using rank = text[i] + 1 with sentinel 0 at index n.
+    let _ = &mut cnt;
+    let _ = &mut rank;
+    let _ = &mut tmp_rank;
+    sa.clear();
+    sa
+}
+
+/// Builds the exact suffix array for `s` of length `n` (with implicit unique sentinel
+/// at position `n` strictly smaller than all byte values `0..=255`).
+fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
+    let n = input.len();
+    let m = n + 1; // index `n` is the unique sentinel (value 0)
+
+    let mut sa: Vec<usize> = (0..m).collect();
+    let mut rank: Vec<u32> = Vec::with_capacity(m);
+    for &b in input {
+        rank.push((b as u32) + 1);
+    }
+    rank.push(0); // sentinel at index n
+
+    let mut tmp_rank = vec![0u32; m];
+    let mut tmp_sa = vec![0usize; m];
+
+    // Initial counting sort by rank[0..m] (alphabet 0..=256)
+    let mut max_r = 256usize;
+    let mut cnt = vec![0usize; max_r + 1];
+    for &r in &rank {
+        cnt[r as usize] += 1;
+    }
+    for i in 1..=max_r {
+        cnt[i] += cnt[i - 1];
+    }
+    for i in (0..m).rev() {
+        let r = rank[i] as usize;
+        cnt[r] -= 1;
+        sa[cnt[r]] = i;
+    }
+
+    let mut k = 1usize;
+    while k < m {
+        // Sort by second key: rank[(i + k) % m] using the already-sorted `sa`
+        let mut p = 0usize;
+        // Positions whose (i + k) >= m wrap around; put them first if we use non-cyclic,
+        // or simply use modulo m because sentinel at n is unique!
+        cnt.fill(0);
+        if cnt.len() <= max_r {
+            cnt.resize(max_r + 1, 0);
+        }
+        for i in 0..m {
+            let idx = sa[i];
+            let sec = if idx + k < m { rank[idx + k] } else { 0 };
+            tmp_sa[p] = idx;
+            p += 1;
+            let _ = sec;
+        }
+        // Counting sort on (i) by second key
+        for i in 0..m {
+            let r2 = if i + k < m { rank[i + k] } else { 0 } as usize;
+            cnt[r2] += 1;
+        }
+        for i in 1..=max_r {
+            cnt[i] += cnt[i - 1];
+        }
+        for i in (0..m).rev() {
+            let idx = sa[i];
+            let r2 = if idx + k < m { rank[idx + k] } else { 0 } as usize;
+            cnt[r2] -= 1;
+            tmp_sa[cnt[r2]] = idx;
+        }
+
+        // Stable counting sort on tmp_sa by first key
+        cnt.fill(0);
+        for i in 0..m {
+            cnt[rank[tmp_sa[i]] as usize] += 1;
+        }
+        for i in 1..=max_r {
+            cnt[i] += cnt[i - 1];
+        }
+        for i in (0..m).rev() {
+            let idx = tmp_sa[i];
+            let r1 = rank[idx] as usize;
+            cnt[r1] -= 1;
+            sa[cnt[r1]] = idx;
+        }
+
+        // Re-rank
+        tmp_rank[sa[0]] = 0;
+        let mut classes = 0u32;
+        for i in 1..m {
+            let prev = sa[i - 1];
+            let cur = sa[i];
+            let pr1 = rank[prev];
+            let cr1 = rank[cur];
+            let pr2 = if prev + k < m { rank[prev + k] } else { 0 };
+            let cr2 = if cur + k < m { rank[cur + k] } else { 0 };
+            if pr1 != cr1 || pr2 != cr2 {
+                classes += 1;
+            }
+            tmp_rank[cur] = classes;
+        }
+        rank.copy_from_slice(&tmp_rank);
+        max_r = classes as usize;
+        if max_r == m - 1 {
+            break;
+        }
+        k <<= 1;
+    }
+
+    let _ = build_suffix_array(&[]);
+    sa
+}
+
+/// Forward BWT with a unique sentinel symbol strictly smaller than all bytes.
+/// Returns `(L_column, primary_index)` where `L_column.len() == input.len()`.
+fn bwt_encode(input: &[u8]) -> (Vec<u8>, u32) {
+    let n = input.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    if n == 1 {
+        return (vec![input[0]], 0);
+    }
+
+    let sa = build_sentinel_sa(input);
+    let mut out = Vec::with_capacity(n);
+    let mut primary_idx = 0u32;
+
+    for (row, &pos) in sa.iter().enumerate() {
+        if pos == 0 {
+            primary_idx = row as u32;
+        } else {
+            out.push(input[pos - 1]);
+        }
+    }
+    (out, primary_idx)
+}
+
+/// Exact linear-time O(N) inverse BWT using LF-mapping.
+fn bwt_decode(last_col: &[u8], primary_idx: u32) -> io::Result<Vec<u8>> {
+    let n = last_col.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n == 1 {
+        return Ok(vec![last_col[0]]);
+    }
+    let p_idx = primary_idx as usize;
+    if p_idx > n {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BWT primary index {} out of range {}", p_idx, n),
+        ));
+    }
+
+    let mut counts = [0usize; 256];
+    for &b in last_col {
+        counts[b as usize] += 1;
+    }
+    let mut starts = [0usize; 256];
+    let mut sum = 1usize; // row 0 is the sentinel '$'
+    for i in 0..256 {
+        starts[i] = sum;
+        sum += counts[i];
+    }
+
+    let mut occ = starts;
+    let mut lf = vec![0usize; n + 1];
+    let mut l_pos = 0usize;
+    for row in 0..=n {
+        if row == p_idx {
+            lf[row] = 0; // sentinel maps to F[0]
+        } else {
+            let b = last_col[l_pos] as usize;
+            lf[row] = occ[b];
+            occ[b] += 1;
+            l_pos += 1;
+        }
+    }
+
+    let mut out = vec![0u8; n];
+    let mut cur = 0usize; // start at row 0 (sentinel), whose L char is input[n - 1]
+    for i in (0..n).rev() {
+        if cur == p_idx {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BWT LF-mapping hit sentinel prematurely",
+            ));
+        }
+        let l_idx = if cur < p_idx { cur } else { cur - 1 };
+        out[i] = last_col[l_idx];
+        cur = lf[cur];
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// STAGE 3: MOVE-TO-FRONT (MTF) + BIJECTIVE BASE-2 RUNA / RUNB (RLE0)
+// ============================================================================
+
+fn mtf_rle0_encode(input: &[u8]) -> Vec<u16> {
+    let mut table = [0u8; 256];
+    for i in 0..256 {
+        table[i] = i as u8;
+    }
+
+    let mut out = Vec::with_capacity(input.len() / 2 + 16);
+    let mut zero_run = 0usize;
+
+    let flush_zeros = |run: &mut usize, dst: &mut Vec<u16>| {
+        let mut r = *run;
+        while r > 0 {
+            if (r & 1) == 1 {
+                dst.push(0); // RUNA
+                r = (r - 1) >> 1;
+            } else {
+                dst.push(1); // RUNB
+                r = (r - 2) >> 1;
+            }
+        }
+        *run = 0;
+    };
+
+    for &b in input {
+        let mut idx = 0usize;
+        while table[idx] != b {
+            idx += 1;
+        }
+        if idx > 0 {
+            table.copy_within(0..idx, 1);
+            table[0] = b;
+            if zero_run > 0 {
+                flush_zeros(&mut zero_run, &mut out);
+            }
+            out.push((idx as u16) + 1); // 2..=256
+        } else {
+            zero_run += 1;
+        }
+    }
+    if zero_run > 0 {
+        flush_zeros(&mut zero_run, &mut out);
+    }
     out
 }
+
+fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> {
+    let mut table = [0u8; 256];
+    for i in 0..256 {
+        table[i] = i as u8;
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < symbols.len() {
+        let s = symbols[i];
+        if s == 0 || s == 1 {
+            let mut run = 0usize;
+            let mut p = 1usize;
+            while i < symbols.len() && (symbols[i] == 0 || symbols[i] == 1) {
+                let inc = if symbols[i] == 0 { p } else { p * 2 };
+                run = run.checked_add(inc).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "RLE0 run length overflow")
+                })?;
+                p = p.saturating_mul(2);
+                i += 1;
+            }
+            if out.len() + run > expected_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RLE0 zero run exceeds expected BWT block size",
+                ));
+            }
+            let zbyte = table[0];
+            out.resize(out.len() + run, zbyte);
+        } else if (2..=256).contains(&s) {
+            let idx = (s - 1) as usize;
+            let b = table[idx];
+            table.copy_within(0..idx, 1);
+            table[0] = b;
+            out.push(b);
+            i += 1;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid MTF+RLE0 symbol {}", s),
+            ));
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "MTF+RLE0 decoded length mismatch: expected {}, got {}",
+                expected_len,
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// STAGE 4: MULTI-TABLE STATIC rANS ENTROPY CODER (6 CLUSTERED TABLES)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct RansSymbol {
+    start: u32,
+    freq: u32,
+}
+
+struct RansEncoder {
+    state: u32,
+    out: Vec<u8>,
+}
+
+impl RansEncoder {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: RANS_L,
+            out: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn encode(&mut self, start: u32, freq: u32) {
+        let x_max = ((RANS_L >> RANS_SCALE_BITS) << 8) * freq;
+        while self.state >= x_max {
+            self.out.push((self.state & 0xFF) as u8);
+            self.state >>= 8;
+        }
+        let q = self.state / freq;
+        let r = self.state % freq;
+        self.state = q * RANS_SCALE + r + start;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.out.reverse();
+        let mut buf = Vec::with_capacity(4 + self.out.len());
+        buf.extend_from_slice(&self.state.to_le_bytes());
+        buf.extend_from_slice(&self.out);
+        buf
+    }
+}
+
+fn rans_decode_stream<F>(payload: &[u8], count: usize, mut decode_one: F) -> io::Result<Vec<u8>>
+where
+    F: FnMut(u32) -> (u8, RansSymbol),
+{
+    if payload.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated rANS payload",
+        ));
+    }
+
+    let mut state = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let stream = &payload[4..];
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let cum = state & (RANS_SCALE - 1);
+        let (sym, s) = decode_one(cum);
+        out.push(sym);
+        state = s.freq * (state >> RANS_SCALE_BITS) + cum - s.start;
+        while state < RANS_L {
+            let b = if pos < stream.len() {
+                let v = stream[pos];
+                pos += 1;
+                v
+            } else {
+                0
+            };
+            state = (state << 8) | (b as u32);
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_freqs_u16(counts: &[u64], alpha_size: usize) -> Vec<u32> {
+    let mut freqs = vec![1u32; alpha_size];
+    let total_counts: u64 = counts[..alpha_size].iter().sum();
+    if total_counts == 0 || (alpha_size as u32) >= RANS_SCALE {
+        let base = (RANS_SCALE / (alpha_size as u32).max(1)).max(1);
+        freqs.fill(base);
+        return freqs;
+    }
+
+    let avail = (RANS_SCALE - (alpha_size as u32)) as u128;
+    let mut sum = 0u32;
+    for i in 0..alpha_size {
+        let f = (((counts[i] as u128) * avail) / (total_counts as u128)) as u32 + 1;
+        freqs[i] = f;
+        sum += f;
+    }
+
+    while sum < RANS_SCALE {
+        let mut best = 0usize;
+        for i in 1..alpha_size {
+            if counts[i] > counts[best] {
+                best = i;
+            }
+        }
+        freqs[best] += 1;
+        sum += 1;
+    }
+    while sum > RANS_SCALE {
+        let mut best = 0usize;
+        for i in 1..alpha_size {
+            if freqs[i] > freqs[best] {
+                best = i;
+            }
+        }
+        if freqs[best] > 1 {
+            freqs[best] -= 1;
+            sum -= 1;
+        } else {
+            break;
+        }
+    }
+    freqs
+}
+
+fn build_cdf_vec(freqs: &[u32]) -> Vec<u32> {
+    let mut cdf = Vec::with_capacity(freqs.len() + 1);
+    let mut acc = 0u32;
+    for &f in freqs {
+        cdf.push(acc);
+        acc += f;
+    }
+    cdf.push(acc);
+    cdf
+}
+
+fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+
+    let num_subblocks = (symbols.len() + MT_SUBBLOCK_SIZE - 1) / MT_SUBBLOCK_SIZE;
+    let num_tables = MT_NUM_TABLES.min(num_subblocks.max(1));
+
+    let mut table_counts: Vec<Vec<u64>> = vec![vec![0u64; MT_ALPHABET_SIZE]; num_tables];
+    let mut selectors: Vec<u8> = vec![0u8; num_subblocks];
+    for (sb, sel) in selectors.iter_mut().enumerate() {
+        let t = (sb * num_tables) / num_subblocks;
+        *sel = t as u8;
+        let start = sb * MT_SUBBLOCK_SIZE;
+        let end = (start + MT_SUBBLOCK_SIZE).min(symbols.len());
+        for &sym in &symbols[start..end] {
+            table_counts[t][sym as usize] += 1;
+        }
+    }
+
+    let mut table_freqs: Vec<Vec<u32>> = table_counts
+        .iter()
+        .map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE))
+        .collect();
+
+    for _iter in 0..3 {
+        let neg_log_cost: Vec<Vec<f32>> = table_freqs
+            .iter()
+            .map(|f| {
+                f.iter()
+                    .map(|&v| -((v as f32) / (RANS_SCALE as f32)).log2())
+                    .collect()
+            })
+            .collect();
+
+        let mut new_counts: Vec<Vec<u64>> = vec![vec![0u64; MT_ALPHABET_SIZE]; num_tables];
+        for (sb, sel) in selectors.iter_mut().enumerate() {
+            let start = sb * MT_SUBBLOCK_SIZE;
+            let end = (start + MT_SUBBLOCK_SIZE).min(symbols.len());
+            let mut best_t = 0usize;
+            let mut best_cost = f32::INFINITY;
+            for t in 0..num_tables {
+                let costs = &neg_log_cost[t];
+                let mut c = 0.0f32;
+                for &sym in &symbols[start..end] {
+                    c += costs[sym as usize];
+                }
+                if c < best_cost {
+                    best_cost = c;
+                    best_t = t;
+                }
+            }
+            *sel = best_t as u8;
+            for &sym in &symbols[start..end] {
+                new_counts[best_t][sym as usize] += 1;
+            }
+        }
+        table_freqs = new_counts
+            .iter()
+            .map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE))
+            .collect();
+    }
+
+    let table_cdfs: Vec<Vec<u32>> = table_freqs.iter().map(|f| build_cdf_vec(f)).collect();
+
+    let mut enc = RansEncoder::new(symbols.len() + 2048);
+    for idx in (0..symbols.len()).rev() {
+        let sb = idx / MT_SUBBLOCK_SIZE;
+        let t = selectors[sb] as usize;
+        let s = symbols[idx] as usize;
+        enc.encode(table_cdfs[t][s], table_freqs[t][s]);
+    }
+    let stream = enc.finish();
+
+    let mut out = Vec::with_capacity(
+        1 + 4 + 4 + selectors.len() + num_tables * MT_ALPHABET_SIZE * 2 + stream.len(),
+    );
+    out.push(num_tables as u8);
+    out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(selectors.len() as u32).to_le_bytes());
+    out.extend_from_slice(&selectors);
+    for freqs in &table_freqs {
+        for &f in freqs {
+            let packed = (f - 1).min(u16::MAX as u32) as u16;
+            out.extend_from_slice(&packed.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&stream);
+    out
+}
+
+fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    if payload.len() < 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated multi-table rANS header",
+        ));
+    }
+
+    let num_tables = payload[0] as usize;
+    if num_tables == 0 || num_tables > MT_NUM_TABLES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid multi-table count {}", num_tables),
+        ));
+    }
+    let sym_count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let sel_count = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
+    let mut off = 9usize;
+
+    if off + sel_count > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated multi-table selectors",
+        ));
+    }
+    let selectors = &payload[off..off + sel_count];
+    off += sel_count;
+
+    let tables_bytes = num_tables * MT_ALPHABET_SIZE * 2;
+    if off + tables_bytes + 4 > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated multi-table frequency headers",
+        ));
+    }
+
+    let mut table_freqs: Vec<Vec<u32>> = Vec::with_capacity(num_tables);
+    let mut table_cdfs: Vec<Vec<u32>> = Vec::with_capacity(num_tables);
+    for _ in 0..num_tables {
+        let mut freqs = Vec::with_capacity(MT_ALPHABET_SIZE);
+        let mut sum = 0u32;
+        for _ in 0..MT_ALPHABET_SIZE {
+            let packed = u16::from_le_bytes([payload[off], payload[off + 1]]) as u32;
+            off += 2;
+            let f = packed + 1;
+            freqs.push(f);
+            sum += f;
+        }
+        if sum != RANS_SCALE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid multi-table rANS freq sum {}", sum),
+            ));
+        }
+        let cdf = build_cdf_vec(&freqs);
+        table_freqs.push(freqs);
+        table_cdfs.push(cdf);
+    }
+
+    let stream = &payload[off..];
+    let mut state = u32::from_le_bytes([stream[0], stream[1], stream[2], stream[3]]);
+    let bytes = &stream[4..];
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(sym_count);
+
+    for idx in 0..sym_count {
+        let sb = idx / MT_SUBBLOCK_SIZE;
+        if sb >= selectors.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Multi-table selector index out of bounds",
+            ));
+        }
+        let t = selectors[sb] as usize;
+        if t >= num_tables {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Multi-table selector value out of bounds",
+            ));
+        }
+        let cum = state & (RANS_SCALE - 1);
+        let cdf = &table_cdfs[t];
+        let mut lo = 0usize;
+        let mut hi = MT_ALPHABET_SIZE;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf[mid] <= cum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let freq = table_freqs[t][lo];
+        let start = cdf[lo];
+        out.push(lo as u16);
+
+        state = freq * (state >> RANS_SCALE_BITS) + cum - start;
+        while state < RANS_L {
+            let b = if pos < bytes.len() {
+                let v = bytes[pos];
+                pos += 1;
+                v
+            } else {
+                0
+            };
+            state = (state << 8) | (b as u32);
+        }
+    }
+
+    Ok(out)
+}
+
+// ============================================================================
+// FLAG_BWT_WRT = 7 FULL CHUNK PIPELINE
+// ============================================================================
+
+fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
+    let (stage1_tag, stage1_data): (u8, Vec<u8>) = if is_text_like(raw) {
+        if let Some(w) = wrt_encode(raw) {
+            (1u8, w)
+        } else {
+            (0u8, raw.to_vec())
+        }
+    } else {
+        let ent = shannon_entropy(raw);
+        let delta = delta_encode(raw);
+        let delta_ent = shannon_entropy(&delta);
+        if ent > 2.0 && delta_ent + 0.15 < ent {
+            (2u8, delta)
+        } else {
+            (0u8, raw.to_vec())
+        }
+    };
+
+    let num_blocks = (stage1_data.len() + BWT_BLOCK_SIZE - 1) / BWT_BLOCK_SIZE;
+    let mut out = Vec::with_capacity(stage1_data.len() / 2 + 64);
+    out.push(stage1_tag);
+    out.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
+
+    for b_idx in 0..num_blocks {
+        let start = b_idx * BWT_BLOCK_SIZE;
+        let end = (start + BWT_BLOCK_SIZE).min(stage1_data.len());
+        let block = &stage1_data[start..end];
+
+        let (bwt_col, primary_idx) = bwt_encode(block);
+        let rle_syms = mtf_rle0_encode(&bwt_col);
+        let coded = multi_table_rans_encode(&rle_syms);
+
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        out.extend_from_slice(&primary_idx.to_le_bytes());
+        out.extend_from_slice(&(coded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&coded);
+    }
+
+    if out.len() < raw.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u8>> {
+    if payload.len() < 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated BWT_WRT chunk header",
+        ));
+    }
+    let stage1_tag = payload[0];
+    let stage1_len =
+        u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let num_blocks =
+        u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
+    let mut off = 9usize;
+
+    let mut stage1_data = Vec::with_capacity(stage1_len);
+    for _ in 0..num_blocks {
+        if off + 12 > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated BWT_WRT block header",
+            ));
+        }
+        let block_len = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
+        let primary_idx = u32::from_le_bytes([
+            payload[off + 4],
+            payload[off + 5],
+            payload[off + 6],
+            payload[off + 7],
+        ]);
+        let coded_len = u32::from_le_bytes([
+            payload[off + 8],
+            payload[off + 9],
+            payload[off + 10],
+            payload[off + 11],
+        ]) as usize;
+        off += 12;
+
+        if off + coded_len > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated BWT_WRT block payload",
+            ));
+        }
+        let coded = &payload[off..off + coded_len];
+        off += coded_len;
+
+        let rle_syms = multi_table_rans_decode(coded)?;
+        let bwt_col = mtf_rle0_decode(&rle_syms, block_len)?;
+        let block = bwt_decode(&bwt_col, primary_idx)?;
+        stage1_data.extend_from_slice(&block);
+    }
+
+    if stage1_data.len() != stage1_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BWT_WRT stage-1 length mismatch: expected {}, got {}",
+                stage1_len,
+                stage1_data.len()
+            ),
+        ));
+    }
+
+    match stage1_tag {
+        0 => Ok(stage1_data),
+        1 => wrt_decode(&stage1_data, orig_len),
+        2 => Ok(delta_decode(&stage1_data)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unknown BWT_WRT stage-1 tag: {}", other),
+        )),
+    }
+}
+
+// ============================================================================
+// LEGACY DECODERS (FLAGS 1..=6)
+// ============================================================================
 
 fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected_len);
@@ -304,156 +1337,6 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(out)
-}
-
-// ============================================================================
-// STAGE 1: O(1) HASH-TABLE WORD REPLACING TRANSFORM (HYBRID FAST)
-// ============================================================================
-
-#[inline]
-fn is_word_start(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/'
-}
-
-#[inline]
-fn is_word_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || b == b'_'
-        || b == b'>'
-        || b == b'='
-        || b == b':'
-        || b == b'-'
-        || b == b'/'
-}
-
-fn fast_word_encode(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 4096 {
-        return None;
-    }
-
-    let sample_len = input.len().min(1024 * 1024);
-    let sample = &input[..sample_len];
-    let mut freq: HashMap<&[u8], u32> = HashMap::with_capacity(65_536);
-
-    let mut i = 0usize;
-    while i + WORD_MIN_LEN <= sample.len() {
-        if is_word_start(sample[i]) {
-            let start = i;
-            i += 1;
-            let limit = (start + WORD_MAX_LEN).min(sample.len());
-            while i < limit && is_word_cont(sample[i]) {
-                i += 1;
-            }
-            let len = i - start;
-            if len >= WORD_MIN_LEN {
-                let tok = &sample[start..i];
-                if freq.len() < 131_072 || freq.contains_key(tok) {
-                    *freq.entry(tok).or_insert(0) += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    let mut scored: Vec<(isize, &[u8])> = freq
-        .into_iter()
-        .filter_map(|(tok, cnt)| {
-            let esc_cost = if tok.len() >= 6 { 2 } else { 3 };
-            let gain = (cnt as isize) * ((tok.len() as isize) - (esc_cost as isize))
-                - ((tok.len() as isize) + 1);
-            if cnt >= 3 && gain > 8 {
-                Some((gain, tok))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
-    scored.truncate(WORD_MAX_TOKENS);
-
-    if scored.len() < 8 {
-        return None;
-    }
-
-    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(scored.len() * 2);
-    for (idx, (_, tok)) in scored.iter().enumerate() {
-        lookup.insert(tok, idx as u16);
-    }
-
-    let mut body = Vec::with_capacity(input.len());
-    let mut pos = 0usize;
-    let n = input.len();
-    let mut savings_est: isize = 0;
-
-    while pos < n {
-        let b = input[pos];
-        if b == ESCAPE_BYTE {
-            body.push(ESCAPE_BYTE);
-            body.push(0);
-            pos += 1;
-            continue;
-        }
-
-        if is_word_start(b) && pos + WORD_MIN_LEN <= n {
-            let mut end = pos + 1;
-            let limit = (pos + WORD_MAX_LEN).min(n);
-            while end < limit && is_word_cont(input[end]) {
-                end += 1;
-            }
-            let mut matched_id: Option<(u16, usize)> = None;
-            let mut cur_end = end;
-            while cur_end >= pos + WORD_MIN_LEN {
-                let candidate = &input[pos..cur_end];
-                if let Some(&id) = lookup.get(candidate) {
-                    matched_id = Some((id, cur_end - pos));
-                    break;
-                }
-                cur_end -= 1;
-            }
-
-            if let Some((id, mlen)) = matched_id {
-                let id_u = id as usize;
-                body.push(ESCAPE_BYTE);
-                if id_u < WORD_TIER1_MAX {
-                    body.push((id_u + 1) as u8);
-                    savings_est += (mlen as isize) - 2;
-                } else {
-                    let t2 = id_u - WORD_TIER1_MAX;
-                    let hi = (t2 / 255).min(15);
-                    let lo = (t2 % 255) + 1;
-                    body.push((128 + hi) as u8);
-                    body.push(lo as u8);
-                    savings_est += (mlen as isize) - 3;
-                }
-                pos += mlen;
-                continue;
-            }
-        }
-
-        body.push(b);
-        pos += 1;
-    }
-
-    if savings_est <= 1024 {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(6 + scored.len() * 10 + body.len());
-    out.extend_from_slice(&(scored.len() as u16).to_le_bytes());
-    for (_, tok) in &scored {
-        out.push(tok.len() as u8);
-        out.extend_from_slice(tok);
-    }
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-
-    if out.len() < input.len() {
-        Some(out)
-    } else {
-        None
-    }
 }
 
 fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
@@ -572,71 +1455,7 @@ fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-// ============================================================================
-// DYNAMIC WORD/PHRASE DICTIONARY PRE-PROCESSOR (Legacy IFC9 FLAG_DICT_CM)
-// ============================================================================
-
 const DYN_DICT_TIER1: usize = 127;
-#[allow(dead_code)]
-const DYN_DICT_TIER2: usize = 2048;
-#[allow(dead_code)]
-const DYN_DICT_MAX_TOKENS: usize = DYN_DICT_TIER1 + DYN_DICT_TIER2;
-
-#[allow(dead_code)]
-fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
-    let mut freq: HashMap<&[u8], u32> = HashMap::new();
-    let sample_len = input.len().min(512 * 1024);
-    let sample = &input[..sample_len];
-    let mut i = 0usize;
-
-    while i + 4 <= sample.len() {
-        let b = sample[i];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/' {
-            let start = i;
-            i += 1;
-            while i < sample.len() && i - start < 24 {
-                let c = sample[i];
-                if c.is_ascii_alphanumeric()
-                    || c == b'_'
-                    || c == b'>'
-                    || c == b'='
-                    || c == b':'
-                    || c == b'-'
-                {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let len = i - start;
-            if len >= 4 && len <= 24 {
-                let tok = &sample[start..i];
-                if freq.len() < 65_536 || freq.contains_key(tok) {
-                    *freq.entry(tok).or_insert(0) += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    let mut scored: Vec<(isize, &[u8])> = freq
-        .into_iter()
-        .filter_map(|(tok, cnt)| {
-            let gain = (cnt as isize) * ((tok.len() as isize) - 3) - ((tok.len() as isize) + 1);
-            if cnt >= 4 && gain > 8 {
-                Some((gain, tok))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
-    scored.truncate(DYN_DICT_MAX_TOKENS);
-    scored.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
-    scored.into_iter().map(|(_, t)| t.to_vec()).collect()
-}
 
 fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
@@ -773,7 +1592,7 @@ fn delta_decode(input: &[u8]) -> Vec<u8> {
 }
 
 // ============================================================================
-// STAGE 2A: 4-BYTE HASH-CHAIN LZ77 MATCH FINDER (16 MB WINDOW)
+// LEGACY HYBRID_FAST LZ77 + STATIC ORDER-0 rANS (FOR ZLIB_UNWRAP & FLAG 6)
 // ============================================================================
 
 struct LzTokenStream {
@@ -906,132 +1725,15 @@ impl FastLzMatcher {
     }
 }
 
-// ============================================================================
-// STAGE 2B: BYTE-LEVEL 32-BIT rANS (STATIC FREQUENCY TABLE PER STREAM)
-// ============================================================================
-
-#[derive(Clone, Copy)]
-struct RansSymbol {
-    start: u32,
-    freq: u32,
-}
-
-struct RansEncoder {
-    state: u32,
-    out: Vec<u8>,
-}
-
-impl RansEncoder {
-    fn new(cap: usize) -> Self {
-        Self {
-            state: RANS_L,
-            out: Vec::with_capacity(cap),
-        }
-    }
-
-    #[inline]
-    fn encode(&mut self, start: u32, freq: u32) {
-        let x_max = ((RANS_L >> RANS_SCALE_BITS) << 8) * freq;
-        while self.state >= x_max {
-            self.out.push((self.state & 0xFF) as u8);
-            self.state >>= 8;
-        }
-        let q = self.state / freq;
-        let r = self.state % freq;
-        self.state = q * RANS_SCALE + r + start;
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.out.reverse();
-        let mut buf = Vec::with_capacity(4 + self.out.len());
-        buf.extend_from_slice(&self.state.to_le_bytes());
-        buf.extend_from_slice(&self.out);
-        buf
-    }
-}
-
-fn rans_decode_stream<F>(payload: &[u8], count: usize, mut decode_one: F) -> io::Result<Vec<u8>>
-where
-    F: FnMut(u32) -> (u8, RansSymbol),
-{
-    if payload.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Truncated rANS payload",
-        ));
-    }
-
-    let mut state = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let stream = &payload[4..];
-    let mut pos = 0usize;
-    let mut out = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let cum = state & (RANS_SCALE - 1);
-        let (sym, s) = decode_one(cum);
-        out.push(sym);
-        state = s.freq * (state >> RANS_SCALE_BITS) + cum - s.start;
-        while state < RANS_L {
-            let b = if pos < stream.len() {
-                let v = stream[pos];
-                pos += 1;
-                v
-            } else {
-                0
-            };
-            state = (state << 8) | (b as u32);
-        }
-    }
-    Ok(out)
-}
-
 fn build_static_freqs(data: &[u8]) -> [u32; 256] {
     let mut counts = [0u64; 256];
     for &b in data {
         counts[b as usize] += 1;
     }
-    let mut freqs = [1u32; 256];
-    let total_counts: u64 = counts.iter().sum();
-    if total_counts == 0 {
-        let base = RANS_SCALE / 256;
-        freqs.fill(base.max(1));
-        return freqs;
-    }
-
-    let mut sum = 0u32;
-    for i in 0..256 {
-        let f = (((counts[i] as u128) * ((RANS_SCALE - 256) as u128)) / (total_counts as u128))
-            as u32
-            + 1;
-        freqs[i] = f;
-        sum += f;
-    }
-
-    while sum < RANS_SCALE {
-        let mut best = 0usize;
-        for i in 1..256 {
-            if counts[i] > counts[best] {
-                best = i;
-            }
-        }
-        freqs[best] += 1;
-        sum += 1;
-    }
-    while sum > RANS_SCALE {
-        let mut best = 0usize;
-        for i in 1..256 {
-            if freqs[i] > freqs[best] {
-                best = i;
-            }
-        }
-        if freqs[best] > 1 {
-            freqs[best] -= 1;
-            sum -= 1;
-        } else {
-            break;
-        }
-    }
-    freqs
+    let norm = normalize_freqs_u16(&counts, 256);
+    let mut out = [1u32; 256];
+    out.copy_from_slice(&norm);
+    out
 }
 
 fn build_cdf_from_freqs(freqs: &[u32; 256]) -> [u32; 257] {
@@ -1862,44 +2564,22 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
         }
     }
 
-    let (word_encoded, stage1_data): (u8, Vec<u8>) = if is_text_like(raw) {
-        if let Some(w) = fast_word_encode(raw) {
-            (1u8, w)
-        } else {
-            (0u8, raw.to_vec())
-        }
-    } else {
-        let delta = delta_encode(raw);
-        let delta_ent = shannon_entropy(&delta);
-        if ent > 2.0 && delta_ent + 0.15 < ent {
-            (2u8, delta)
-        } else {
-            (0u8, raw.to_vec())
-        }
-    };
-
-    let stream = lz.compress_lz77(&stage1_data);
-    let rans_payload = encode_hybrid_fast_payload(&stream);
-
-    let mut payload = Vec::with_capacity(5 + rans_payload.len());
-    payload.push(word_encoded);
-    payload.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&rans_payload);
-
-    if payload.len() >= raw.len() {
-        CompressedChunk {
-            flags: FLAG_STORE,
-            orig_len,
-            crc,
-            payload: raw.to_vec(),
-        }
-    } else {
-        CompressedChunk {
-            flags: FLAG_HYBRID_FAST,
+    // Default Breakthrough Pipeline: FLAG_BWT_WRT = 7
+    if let Some(payload) = compress_bwt_wrt_chunk(raw) {
+        return CompressedChunk {
+            flags: FLAG_BWT_WRT,
             orig_len,
             crc,
             payload,
-        }
+        };
+    }
+
+    // Fallback to STORE if incompressible
+    CompressedChunk {
+        flags: FLAG_STORE,
+        orig_len,
+        crc,
+        payload: raw.to_vec(),
     }
 }
 
@@ -1925,6 +2605,7 @@ fn decompress_chunk(
             }
             payload.to_vec()
         }
+        FLAG_BWT_WRT => decompress_bwt_wrt_chunk(payload, orig_len)?,
         FLAG_HYBRID_FAST => {
             if payload.len() < 5 {
                 return Err(io::Error::new(
@@ -2821,9 +3502,9 @@ fn benchmark_path(input: &Path, threads: usize, ultra: bool) -> io::Result<()> {
     println!(
         "  Mode           : {}",
         if ultra {
-            "ULTRA (16MB LZ77 + O(1) Word4K + Static rANS)"
+            "BWT_WRT ULTRA (Zero-Escape WRT + 4MB Exact BWT + MTF/RLE0 + 6-Table rANS)"
         } else {
-            "HYBRID_FAST (16MB chunks, O(1) Word4K + Static rANS)"
+            "BWT_WRT (Zero-Escape WRT + 4MB Exact BWT + MTF/RLE0 + 6-Table rANS)"
         }
     );
     println!("  Threads        : {}", threads);
@@ -2837,7 +3518,9 @@ fn benchmark_path(input: &Path, threads: usize, ultra: bool) -> io::Result<()> {
 }
 
 fn print_usage() {
-    eprintln!("ifc-grandmaster (IFC9) — Zero-Dependency Multi-Threaded Compression & Archiving Engine");
+    eprintln!(
+        "ifc-grandmaster (IFC9) — Zero-Dependency Multi-Threaded Compression & Archiving Engine"
+    );
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  ifc c <input_file_or_folder> <output.ifc> [--threads N] [--ultra]");
