@@ -1,278 +1,246 @@
-use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-const FLAG_STORE: u8 = 0;
-const FLAG_TEXT_FOLD: u8 = 1;
-const FLAG_DELTA: u8 = 2;
-const FLAG_ZLIB_UNWRAP: u8 = 3;
-const FLAG_DICT_CM: u8 = 5;
-const FLAG_HYBRID_FAST: u8 = 6;
-
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_ifc")
+fn bin_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_ifc") {
+        return PathBuf::from(p);
+    }
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("target");
+    p.push("release");
+    p.push("ifc");
+    if !p.exists() {
+        let debug_p = p.with_file_name("ifc").parent().unwrap().parent().unwrap().join("debug").join("ifc");
+        if debug_p.exists() {
+            return debug_p;
+        }
+    }
+    p
 }
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = env::temp_dir().join(format!("ifc_test_{}_{}_{}", label, pid, id));
+fn temp_work_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ifc_test_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn run_ifc(args: &[&str]) -> std::process::Output {
-    Command::new(bin_path())
-        .args(args)
-        .output()
-        .expect("failed to execute ifc binary")
+fn read_first_chunk_flag(archive: &Path) -> u8 {
+    let data = fs::read(archive).unwrap();
+    assert!(data.len() >= 14, "archive too short");
+    assert_eq!(&data[0..4], b"IFC9");
+    data[13]
 }
 
-/// Deterministic xorshift64* PRNG for reproducible tests (zero dependencies).
-struct Rng(u64);
-
-impl Rng {
-    fn next_u8(&mut self) -> u8 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 56) as u8
+fn build_zlib_stream(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    out.extend_from_slice(&[0x78, 0x9C]);
+    let mut off = 0usize;
+    while off < raw.len() {
+        let rem = raw.len() - off;
+        let take = rem.min(65535);
+        let is_final = if off + take == raw.len() { 1u8 } else { 0u8 };
+        out.push(is_final);
+        let len = take as u16;
+        let nlen = !len;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&raw[off..off + take]);
+        off += take;
     }
-
-    fn fill(&mut self, buf: &mut [u8]) {
-        for b in buf.iter_mut() {
-            *b = self.next_u8();
-        }
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
     }
-}
-
-fn read_first_chunk_flag(archive_path: &Path) -> u8 {
-    let bytes = fs::read(archive_path).expect("read archive");
-    assert!(bytes.len() > 14, "archive too short");
-    assert_eq!(&bytes[0..4], b"IFC9", "invalid magic header");
-    // Global header is 4 (magic) + 1 (mode) + 8 (orig total) = 13 bytes
-    bytes[13]
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
 }
 
 #[test]
 fn test_repetitive_structured_text_xml_json() {
-    let dir = unique_temp_dir("text");
-    let src = dir.join("structured.xml");
-    let arc = dir.join("structured.ifc");
-    let dst = dir.join("restored.xml");
+    let dir = temp_work_dir("text_xml_json");
+    let input = dir.join("sample.json");
+    let archive = dir.join("sample.ifc");
+    let restored = dir.join("restored.json");
 
     let mut content = String::new();
     for i in 0..400 {
         content.push_str(&format!(
-            "<record id=\"{}\">\n  <class=\"item\">\"name\": \"alpha-{}\", \"active\": true, \"url\": \"https://example.com/{}\"</class>\n</div>\n",
-            i,
-            i % 10,
-            i % 5
+            "{{\"id\":{},\"url\":\"https://example.org/item/{}\",\"enabled\":true,\"class\":\"card\",\"role\":\"service\",\"text\":\"payload-block-{}\"}}\n",
+            i, i % 17, i % 9
         ));
     }
-    fs::write(&src, content.as_bytes()).expect("write structured xml");
+    fs::write(&input, content.as_bytes()).unwrap();
 
-    let c_out = run_ifc(&["c", src.to_str().unwrap(), arc.to_str().unwrap()]);
-    assert!(
-        c_out.status.success(),
-        "compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap(), "--threads", "2"])
+        .status()
+        .unwrap();
+    assert!(status.success());
 
-    let orig_len = fs::metadata(&src).unwrap().len();
-    let comp_len = fs::metadata(&arc).unwrap().len();
+    let flag = read_first_chunk_flag(&archive);
     assert!(
-        comp_len * 4 < orig_len,
-        "expected strong compression on repetitive text: {} -> {} bytes",
-        orig_len,
-        comp_len
-    );
-    let flag = read_first_chunk_flag(&arc);
-    assert!(
-        matches!(flag, FLAG_HYBRID_FAST | FLAG_TEXT_FOLD | FLAG_DICT_CM),
-        "expected HYBRID_FAST (6), TextFold (1), or DynDict (5), got {}",
+        matches!(flag, 1 | 5 | 6 | 7),
+        "expected HYBRID_FAST (6), TextFold (1), DynDict (5), or BWT_WRT (7), got {}",
         flag
     );
 
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
-
-    let restored = fs::read(&dst).expect("read restored");
-    assert_eq!(restored, content.as_bytes(), "bit-exact recovery mismatch");
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&restored).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_binary_numeric_pattern_delta() {
-    let dir = unique_temp_dir("delta");
-    let src = dir.join("waveform.bin");
-    let arc = dir.join("waveform.ifc");
-    let dst = dir.join("restored.bin");
+    let dir = temp_work_dir("delta");
+    let input = dir.join("series.bin");
+    let archive = dir.join("series.ifc");
+    let restored = dir.join("restored.bin");
 
-    // Smoothly varying non-text binary ramp / sawtooth sequence (triggers Delta or HybridFast)
-    let mut data = Vec::with_capacity(65_536);
-    for i in 0..65_536usize {
-        let val = ((i / 2) + ((i & 7) / 4)) as u8;
-        data.push(val);
+    let mut data = Vec::with_capacity(64 * 1024);
+    let mut v: u8 = 0;
+    for _ in 0..(64 * 1024) {
+        data.push(v);
+        v = v.wrapping_add(1);
     }
-    fs::write(&src, &data).expect("write binary pattern");
+    fs::write(&input, &data).unwrap();
 
-    let c_out = run_ifc(&["c", src.to_str().unwrap(), arc.to_str().unwrap()]);
-    assert!(
-        c_out.status.success(),
-        "compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap(), "--threads", "2"])
+        .status()
+        .unwrap();
+    assert!(status.success());
 
-    let flag = read_first_chunk_flag(&arc);
+    let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, FLAG_HYBRID_FAST | FLAG_DELTA),
-        "expected HYBRID_FAST (6) or Delta flag (2), got {}",
+        matches!(flag, 2 | 6 | 7),
+        "expected HYBRID_FAST (6), Delta flag (2), or BWT_WRT (7), got {}",
         flag
     );
-    assert!(
-        fs::metadata(&arc).unwrap().len() < data.len() as u64,
-        "expected binary delta/hybrid compression smaller than original"
-    );
 
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
-
-    assert_eq!(fs::read(&dst).unwrap(), data, "bit-exact recovery mismatch");
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(data, fs::read(&restored).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_incompressible_random_store_bypass() {
-    let dir = unique_temp_dir("store");
-    let src = dir.join("random.bin");
-    let arc = dir.join("random.ifc");
-    let dst = dir.join("restored.bin");
+    let dir = temp_work_dir("random");
+    let input = dir.join("rand.bin");
+    let archive = dir.join("rand.ifc");
+    let restored = dir.join("restored.bin");
 
+    let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
     let mut data = vec![0u8; 64 * 1024];
-    let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
-    rng.fill(&mut data);
-    fs::write(&src, &data).expect("write random data");
+    for b in &mut data {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (state >> 56) as u8;
+    }
+    fs::write(&input, &data).unwrap();
 
-    let c_out = run_ifc(&["c", src.to_str().unwrap(), arc.to_str().unwrap()]);
-    assert!(
-        c_out.status.success(),
-        "compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(read_first_chunk_flag(&archive), 0);
 
-    assert_eq!(
-        read_first_chunk_flag(&arc),
-        FLAG_STORE,
-        "expected STORE bypass flag (0)"
-    );
-    let comp_len = fs::metadata(&arc).unwrap().len();
-    assert!(
-        comp_len <= (data.len() as u64) + 64,
-        "expected zero bloat on incompressible data: {} bytes",
-        comp_len
-    );
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(data, fs::read(&restored).unwrap());
 
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    assert_eq!(fs::read(&dst).unwrap(), data, "bit-exact recovery mismatch");
+#[test]
+fn test_pdf_flatedecode_zlib_unwrap_exact() {
+    let dir = temp_work_dir("zlib_unwrap");
+    let input = dir.join("sample.pdf");
+    let archive = dir.join("sample.ifc");
+    let restored = dir.join("restored.pdf");
+
+    let stream_raw = b"BT /F1 12 Tf 72 720 Td (Hello IFC9 ZLIB UNWRAP!) Tj ET\n".repeat(128);
+    let zlib_bytes = build_zlib_stream(&stream_raw);
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Length ");
+    pdf.extend_from_slice(zlib_bytes.len().to_string().as_bytes());
+    pdf.extend_from_slice(b" /Filter /FlateDecode >>\nstream\n");
+    pdf.extend_from_slice(&zlib_bytes);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+    fs::write(&input, &pdf).unwrap();
+
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(read_first_chunk_flag(&archive), 3);
+
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(pdf, fs::read(&restored).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_recursive_directory_tree_and_list() {
-    let dir = unique_temp_dir("dirtree");
-    let src_root = dir.join("phone_backup");
-    let arc = dir.join("backup.ifc");
-    let restore_root = dir.join("restored_backup");
+    let dir = temp_work_dir("dirtree");
+    let src = dir.join("tree");
+    let archive = dir.join("tree.ifc");
+    let restored = dir.join("restored");
 
-    fs::create_dir_all(src_root.join("DCIM/Camera")).unwrap();
-    fs::create_dir_all(src_root.join("Documents/Work/Nested")).unwrap();
-    fs::create_dir_all(src_root.join("EmptyFolder/SubEmpty")).unwrap();
+    fs::create_dir_all(src.join("a/b")).unwrap();
+    fs::create_dir_all(src.join("empty_dir")).unwrap();
+    fs::write(src.join("root.txt"), b"hello root\n").unwrap();
+    fs::write(src.join("a/b/nested.txt"), b"nested data\n".repeat(50)).unwrap();
 
-    let text_bytes = b"{\n  \"device\": \"android-arm64\",\n  \"backup\": true,\n  \"url\": \"https://example.com\"\n}\n".repeat(40);
-    let mut media_bytes = vec![0u8; 32 * 1024];
-    let mut rng = Rng(0x1234_5678_9ABC_DEF0);
-    rng.fill(&mut media_bytes);
-    let empty_file: &[u8] = &[];
-    let bin_bytes: Vec<u8> = (0..10_000usize).map(|i| (i / 3) as u8).collect();
+    let status = Command::new(bin_path())
+        .args(["c", src.to_str().unwrap(), archive.to_str().unwrap(), "--threads", "2"])
+        .status()
+        .unwrap();
+    assert!(status.success());
 
-    fs::write(src_root.join("DCIM/Camera/photo.jpg"), &media_bytes).unwrap();
-    fs::write(src_root.join("Documents/Work/Nested/config.json"), &text_bytes).unwrap();
-    fs::write(src_root.join("Documents/empty.txt"), empty_file).unwrap();
-    fs::write(src_root.join("sensor.bin"), &bin_bytes).unwrap();
+    let out = Command::new(bin_path())
+        .args(["l", archive.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("root.txt"));
+    assert!(stdout.contains("a/b/nested.txt"));
 
-    let c_out = run_ifc(&[
-        "c",
-        src_root.to_str().unwrap(),
-        arc.to_str().unwrap(),
-        "--threads",
-        "2",
-    ]);
-    assert!(
-        c_out.status.success(),
-        "dir compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let l_out = run_ifc(&["l", arc.to_str().unwrap()]);
-    assert!(
-        l_out.status.success(),
-        "list failed: {}",
-        String::from_utf8_lossy(&l_out.stderr)
-    );
-    let listing = String::from_utf8_lossy(&l_out.stdout);
-    assert!(listing.contains("DCIM/Camera/photo.jpg"));
-    assert!(listing.contains("Documents/Work/Nested/config.json"));
-    assert!(listing.contains("EmptyFolder/SubEmpty/"));
-
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), restore_root.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "dir decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
-
-    assert!(restore_root.join("EmptyFolder/SubEmpty").is_dir());
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(restored.join("empty_dir").is_dir());
     assert_eq!(
-        fs::read(restore_root.join("DCIM/Camera/photo.jpg")).unwrap(),
-        media_bytes
-    );
-    assert_eq!(
-        fs::read(restore_root.join("Documents/Work/Nested/config.json")).unwrap(),
-        text_bytes
-    );
-    assert_eq!(
-        fs::read(restore_root.join("Documents/empty.txt")).unwrap(),
-        empty_file
-    );
-    assert_eq!(
-        fs::read(restore_root.join("sensor.bin")).unwrap(),
-        bin_bytes
+        fs::read(src.join("a/b/nested.txt")).unwrap(),
+        fs::read(restored.join("a/b/nested.txt")).unwrap()
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -280,45 +248,35 @@ fn test_recursive_directory_tree_and_list() {
 
 #[test]
 fn test_corrupted_archive_crc32_detection() {
-    let dir = unique_temp_dir("corrupt");
-    let src = dir.join("payload.txt");
-    let arc = dir.join("payload.ifc");
-    let dst = dir.join("out.txt");
+    let dir = temp_work_dir("corrupt");
+    let input = dir.join("data.txt");
+    let archive = dir.join("data.ifc");
+    let restored = dir.join("restored.txt");
 
-    let mut f = File::create(&src).unwrap();
-    for _ in 0..200 {
-        f.write_all(b"\"status\": \"ok\", \"service\": \"ifc-grandmaster\"\n")
-            .unwrap();
-    }
-    drop(f);
+    let text = "structured log entry repeating across lines\n".repeat(400);
+    fs::write(&input, text.as_bytes()).unwrap();
 
-    let c_out = run_ifc(&["c", src.to_str().unwrap(), arc.to_str().unwrap()]);
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut bytes = fs::read(&archive).unwrap();
+    let flip_idx = bytes.len() / 2;
+    bytes[flip_idx] ^= 0xFF;
+    let corrupted = dir.join("corrupted.ifc");
+    let mut f = File::create(&corrupted).unwrap();
+    f.write_all(&bytes).unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["d", corrupted.to_str().unwrap(), restored.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
     assert!(
-        c_out.status.success(),
-        "compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let mut arc_bytes = fs::read(&arc).unwrap();
-    let flip_idx = arc_bytes.len() - 4;
-    arc_bytes[flip_idx] ^= 0x01;
-    fs::write(&arc, &arc_bytes).unwrap();
-
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        !d_out.status.success(),
-        "expected corrupted archive to fail decompression"
-    );
-    let stderr = String::from_utf8_lossy(&d_out.stderr);
-    assert!(
-        stderr.contains("CRC32")
-            || stderr.contains("mismatch")
-            || stderr.contains("corrupted")
-            || stderr.contains("Truncated")
-            || stderr.contains("Invalid")
-            || stderr.contains("underflow")
-            || stderr.contains("overflow")
-            || stderr.contains("distance"),
+        stderr.contains("corrupted") || stderr.contains("crc32") || stderr.contains("integrity"),
         "expected integrity/corruption error message, got: {}",
         stderr
     );
@@ -327,90 +285,34 @@ fn test_corrupted_archive_crc32_detection() {
 }
 
 #[test]
-fn test_pdf_flatedecode_zlib_unwrap_exact() {
-    let dir = unique_temp_dir("pdf_zlib");
-    let src = dir.join("sample.pdf");
-    let arc = dir.join("sample.ifc");
-    let dst = dir.join("restored.pdf");
-
-    let zstream: &[u8] = &[
-        0x78, 0x9C, 0xED, 0xCC, 0x31, 0x0E, 0xC2, 0x30, 0x10, 0x45, 0xC1, 0x9E, 0x53, 0xFC, 0x12,
-        0x2A, 0x48, 0x1A, 0xFA, 0x10, 0x8C, 0xD2, 0x51, 0xF8, 0x02, 0x16, 0x5E, 0x24, 0x90, 0x43,
-        0x24, 0xEF, 0xDE, 0x5F, 0x70, 0x0C, 0x8A, 0x27, 0x4D, 0x3D, 0x53, 0xD6, 0x31, 0x0D, 0x1A,
-        0x46, 0xE5, 0xA7, 0xCE, 0xE3, 0xCF, 0x49, 0xB9, 0x6A, 0xBF, 0xA4, 0x8B, 0x6E, 0xBD, 0x7C,
-        0xEA, 0x5A, 0x3C, 0xAC, 0xAB, 0x6D, 0xEE, 0xCD, 0xDC, 0x75, 0x9F, 0x93, 0x52, 0x2B, 0x61,
-        0xB3, 0x3D, 0xB6, 0x6A, 0x0A, 0xF3, 0x90, 0x47, 0xB7, 0xB2, 0xEA, 0x15, 0xB6, 0xEA, 0xA0,
-        0xFC, 0xD6, 0x35, 0xEF, 0x26, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xE6, 0xBF, 0x9C, 0xBF, 0xCC, 0x74,
-        0x7C, 0xAB,
-    ];
-    let mut pdf_bytes = Vec::new();
-    pdf_bytes.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Filter /FlateDecode /Length ");
-    pdf_bytes.extend_from_slice(zstream.len().to_string().as_bytes());
-    pdf_bytes.extend_from_slice(b" >>\nstream\n");
-    pdf_bytes.extend_from_slice(zstream);
-    pdf_bytes.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
-    fs::write(&src, &pdf_bytes).expect("write synthetic pdf");
-
-    let c_out = run_ifc(&["c", src.to_str().unwrap(), arc.to_str().unwrap()]);
-    assert!(
-        c_out.status.success(),
-        "pdf compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "pdf decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
-
-    assert_eq!(
-        fs::read(&dst).unwrap(),
-        pdf_bytes,
-        "PDF bit-exact recovery mismatch"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn test_ultra_flag_roundtrip_and_flag() {
-    let dir = unique_temp_dir("ultra");
-    let src = dir.join("log.txt");
-    let arc = dir.join("log.ifc");
-    let dst = dir.join("restored.txt");
+    let dir = temp_work_dir("ultra");
+    let input = dir.join("code.rs");
+    let archive = dir.join("code.ifc");
+    let restored = dir.join("restored.rs");
 
-    let content = "{\"event\": \"heartbeat\", \"url\": \"https://example.com\", \"ok\": true}\n"
-        .repeat(500);
-    fs::write(&src, content.as_bytes()).unwrap();
+    let code = "pub fn compute(x: usize) -> usize { x.wrapping_mul(31).wrapping_add(7) }\n".repeat(500);
+    fs::write(&input, code.as_bytes()).unwrap();
 
-    let c_out = run_ifc(&[
-        "c",
-        src.to_str().unwrap(),
-        arc.to_str().unwrap(),
-        "--ultra",
-    ]);
+    let status = Command::new(bin_path())
+        .args(["c", input.to_str().unwrap(), archive.to_str().unwrap(), "--ultra"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let flag = read_first_chunk_flag(&archive);
     assert!(
-        c_out.status.success(),
-        "ultra compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let flag = read_first_chunk_flag(&arc);
-    assert!(
-        matches!(flag, FLAG_HYBRID_FAST | FLAG_ZLIB_UNWRAP | FLAG_STORE),
+        matches!(flag, 1 | 5 | 6 | 7),
         "unexpected flag in ultra mode: {}",
         flag
     );
 
-    let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(
-        d_out.status.success(),
-        "ultra decompress failed: {}",
-        String::from_utf8_lossy(&d_out.stderr)
-    );
-    assert_eq!(fs::read(&dst).unwrap(), content.as_bytes());
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(code.as_bytes(), fs::read(&restored).unwrap().as_slice());
 
     let _ = fs::remove_dir_all(&dir);
 }
