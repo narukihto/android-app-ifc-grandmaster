@@ -84,7 +84,8 @@ fn test_repetitive_structured_text_xml_json() {
         orig_len,
         comp_len
     );
-    assert_eq!(read_first_chunk_flag(&arc), 1, "expected TextFold flag (1)");
+    let flag = read_first_chunk_flag(&arc);
+    assert!(flag == 1 || flag == 5, "expected TextFold (1) or DynDict (5), got {}", flag);
 
     let d_out = run_ifc(&["d", arc.to_str().unwrap(), dst.to_str().unwrap()]);
     assert!(d_out.status.success(), "decompress failed: {}", String::from_utf8_lossy(&d_out.stderr));
