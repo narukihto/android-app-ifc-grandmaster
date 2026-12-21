@@ -219,9 +219,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runCommand(mode: String) {
-        val input = etInput.text?.toString()?.trim().orEmpty()
-        val output = etOutput.text?.toString()?.trim().orEmpty()
+        var input = etInput.text?.toString()?.trim().orEmpty()
+        var output = etOutput.text?.toString()?.trim().orEmpty()
         val threadsSel = spThreads.selectedItem?.toString() ?: "Auto"
+
+        // Auto-select the .ifc file from the output field when tapping List or Decompress
+        if ((mode == "l" || mode == "d") && !input.lowercase().endsWith(".ifc") && output.lowercase().endsWith(".ifc")) {
+            val arcFile = File(output)
+            if (arcFile.exists()) {
+                input = output
+                if (mode == "d") {
+                    val base = arcFile.nameWithoutExtension.ifEmpty { "restored" }
+                    output = File(arcFile.parentFile, "${base}_restored").absolutePath
+                }
+            }
+        }
 
         if (input.isEmpty()) {
             appendLog("خطأ: يرجى تحديد مسار الملف أو المجلد.")
