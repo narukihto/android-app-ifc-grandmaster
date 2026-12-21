@@ -80,17 +80,9 @@ const MT_ALPHABET_SIZE: usize = 258;
 const NUM_ORDERS: usize = 12;
 const STD_ORDER_SLOTS: usize = 16_384;
 const ULTRA_ORDER_SLOTS: usize = 262_144;
-const PROB_SCALE: u128 = 4096;
-const PROB_BITS: u32 = 12;
 const STD_MATCH_WIN: usize = 262_144;
 const ULTRA_MATCH_WIN: usize = 4 * 1024 * 1024;
-const MAX_MATCH_LEN: usize = 128;
-const STD_CHAIN_STEPS: usize = 16;
-const ULTRA_CHAIN_STEPS: usize = 32;
 const ULTRA_MODE_BIT: u8 = 0x80;
-const HALF: u64 = 1u64 << 63;
-const QUARTER: u64 = 1u64 << 62;
-const THREE_QUARTERS: u64 = HALF | QUARTER;
 
 const TEXT_TOKENS: &[&[u8]] = &[
     b"function ", b"https://", b"http://", b"return ", b"struct ", b"string",
@@ -180,6 +172,7 @@ fn is_text_like(data: &[u8]) -> bool {
 fn is_wrt_word_start(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'<' | b'/' | b'[' | b']')
 }
+
 #[inline]
 fn is_wrt_word_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -337,7 +330,10 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             i += 1;
         } else if b < WRT_TIER2_BASE {
             let idx = (b - WRT_TIER1_BASE) as usize;
-            out.extend_from_slice(dict.get(idx).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier1"))?);
+            out.extend_from_slice(
+                dict.get(idx)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier1"))?,
+            );
             i += 1;
         } else if b < 0xFE {
             let hi = (b - WRT_TIER2_BASE) as usize;
@@ -346,7 +342,10 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT tier2"));
             }
             let idx = WRT_TIER1_COUNT + (hi << 8) + (body[i] as usize);
-            out.extend_from_slice(dict.get(idx).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier2"))?);
+            out.extend_from_slice(
+                dict.get(idx)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad WRT tier2"))?,
+            );
             i += 1;
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved WRT byte"));
@@ -368,15 +367,29 @@ fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
     let mut tmp_sa = vec![0usize; m];
     let mut max_r = 256usize;
     let mut cnt = vec![0usize; max_r + 1];
-    for &r in &rank { cnt[r as usize] += 1; }
-    for i in 1..=max_r { cnt[i] += cnt[i - 1]; }
-    for i in (0..m).rev() { let r = rank[i] as usize; cnt[r] -= 1; sa[cnt[r]] = i; }
+    for &r in &rank {
+        cnt[r as usize] += 1;
+    }
+    for i in 1..=max_r {
+        cnt[i] += cnt[i - 1];
+    }
+    for i in (0..m).rev() {
+        let r = rank[i] as usize;
+        cnt[r] -= 1;
+        sa[cnt[r]] = i;
+    }
     let mut k = 1usize;
     while k < m {
         cnt.fill(0);
-        if cnt.len() <= max_r { cnt.resize(max_r + 1, 0); }
-        for i in 0..m { cnt[(if i + k < m { rank[i + k] } else { 0 }) as usize] += 1; }
-        for i in 1..=max_r { cnt[i] += cnt[i - 1]; }
+        if cnt.len() <= max_r {
+            cnt.resize(max_r + 1, 0);
+        }
+        for i in 0..m {
+            cnt[(if i + k < m { rank[i + k] } else { 0 }) as usize] += 1;
+        }
+        for i in 1..=max_r {
+            cnt[i] += cnt[i - 1];
+        }
         for i in (0..m).rev() {
             let idx = sa[i];
             let r2 = (if idx + k < m { rank[idx + k] } else { 0 }) as usize;
@@ -384,8 +397,12 @@ fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
             tmp_sa[cnt[r2]] = idx;
         }
         cnt.fill(0);
-        for &idx in &tmp_sa { cnt[rank[idx] as usize] += 1; }
-        for i in 1..=max_r { cnt[i] += cnt[i - 1]; }
+        for &idx in &tmp_sa {
+            cnt[rank[idx] as usize] += 1;
+        }
+        for i in 1..=max_r {
+            cnt[i] += cnt[i - 1];
+        }
         for &idx in tmp_sa.iter().rev() {
             let r1 = rank[idx] as usize;
             cnt[r1] -= 1;
@@ -397,49 +414,76 @@ fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
             let (prev, cur) = (sa[i - 1], sa[i]);
             let pr2 = if prev + k < m { rank[prev + k] } else { 0 };
             let cr2 = if cur + k < m { rank[cur + k] } else { 0 };
-            if rank[prev] != rank[cur] || pr2 != cr2 { classes += 1; }
+            if rank[prev] != rank[cur] || pr2 != cr2 {
+                classes += 1;
+            }
             tmp_rank[cur] = classes;
         }
         rank.copy_from_slice(&tmp_rank);
         max_r = classes as usize;
-        if max_r == m - 1 { break; }
+        if max_r == m - 1 {
+            break;
+        }
         k <<= 1;
     }
     sa
 }
 
 fn bwt_encode(input: &[u8]) -> (Vec<u8>, u32) {
-    if input.len() <= 1 { return (input.to_vec(), 0); }
+    if input.len() <= 1 {
+        return (input.to_vec(), 0);
+    }
     let sa = build_sentinel_sa(input);
     let mut out = Vec::with_capacity(input.len());
     let mut primary_idx = 0u32;
     for (row, &pos) in sa.iter().enumerate() {
-        if pos == 0 { primary_idx = row as u32; } else { out.push(input[pos - 1]); }
+        if pos == 0 {
+            primary_idx = row as u32;
+        } else {
+            out.push(input[pos - 1]);
+        }
     }
     (out, primary_idx)
 }
 
 fn bwt_decode(last_col: &[u8], primary_idx: u32) -> io::Result<Vec<u8>> {
     let n = last_col.len();
-    if n <= 1 { return Ok(last_col.to_vec()); }
+    if n <= 1 {
+        return Ok(last_col.to_vec());
+    }
     let p_idx = primary_idx as usize;
-    if p_idx > n { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad BWT primary")); }
+    if p_idx > n {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad BWT primary"));
+    }
     let mut counts = [0usize; 256];
-    for &b in last_col { counts[b as usize] += 1; }
+    for &b in last_col {
+        counts[b as usize] += 1;
+    }
     let mut starts = [0usize; 256];
     let mut sum = 1usize;
-    for i in 0..256 { starts[i] = sum; sum += counts[i]; }
+    for i in 0..256 {
+        starts[i] = sum;
+        sum += counts[i];
+    }
     let mut occ = starts;
     let mut lf = vec![0usize; n + 1];
     let mut l_pos = 0usize;
     for row in 0..=n {
-        if row == p_idx { lf[row] = 0; }
-        else { let b = last_col[l_pos] as usize; lf[row] = occ[b]; occ[b] += 1; l_pos += 1; }
+        if row == p_idx {
+            lf[row] = 0;
+        } else {
+            let b = last_col[l_pos] as usize;
+            lf[row] = occ[b];
+            occ[b] += 1;
+            l_pos += 1;
+        }
     }
     let mut out = vec![0u8; n];
     let mut cur = 0usize;
     for i in (0..n).rev() {
-        if cur == p_idx { return Err(io::Error::new(io::ErrorKind::InvalidData, "BWT cycle")); }
+        if cur == p_idx {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "BWT cycle"));
+        }
         out[i] = last_col[if cur < p_idx { cur } else { cur - 1 }];
         cur = lf[cur];
     }
@@ -453,8 +497,13 @@ fn mtf_rle0_encode(input: &[u8]) -> Vec<u16> {
     let flush = |run: &mut usize, dst: &mut Vec<u16>| {
         let mut r = *run;
         while r > 0 {
-            if (r & 1) == 1 { dst.push(0); r = (r - 1) >> 1; }
-            else { dst.push(1); r = (r - 2) >> 1; }
+            if (r & 1) == 1 {
+                dst.push(0);
+                r = (r - 1) >> 1;
+            } else {
+                dst.push(1);
+                r = (r - 2) >> 1;
+            }
         }
         *run = 0;
     };
@@ -463,11 +512,17 @@ fn mtf_rle0_encode(input: &[u8]) -> Vec<u16> {
         if idx > 0 {
             table.copy_within(0..idx, 1);
             table[0] = b;
-            if zero_run > 0 { flush(&mut zero_run, &mut out); }
+            if zero_run > 0 {
+                flush(&mut zero_run, &mut out);
+            }
             out.push((idx as u16) + 1);
-        } else { zero_run += 1; }
+        } else {
+            zero_run += 1;
+        }
     }
-    if zero_run > 0 { flush(&mut zero_run, &mut out); }
+    if zero_run > 0 {
+        flush(&mut zero_run, &mut out);
+    }
     out
 }
 
@@ -480,7 +535,8 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
         if s == 0 || s == 1 {
             let (mut run, mut p) = (0usize, 1usize);
             while i < symbols.len() && (symbols[i] == 0 || symbols[i] == 1) {
-                run = run.checked_add(if symbols[i] == 0 { p } else { p * 2 })
+                run = run
+                    .checked_add(if symbols[i] == 0 { p } else { p * 2 })
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RLE0 overflow"))?;
                 p = p.saturating_mul(2);
                 i += 1;
@@ -507,14 +563,30 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 #[derive(Clone, Copy)]
-struct RansSymbol { start: u32, freq: u32 }
-struct RansEncoder { state: u32, out: Vec<u8> }
+struct RansSymbol {
+    start: u32,
+    freq: u32,
+}
+
+struct RansEncoder {
+    state: u32,
+    out: Vec<u8>,
+}
+
 impl RansEncoder {
-    fn new(cap: usize) -> Self { Self { state: RANS_L, out: Vec::with_capacity(cap) } }
+    fn new(cap: usize) -> Self {
+        Self {
+            state: RANS_L,
+            out: Vec::with_capacity(cap),
+        }
+    }
     #[inline]
     fn encode(&mut self, start: u32, freq: u32) {
         let x_max = ((RANS_L >> RANS_SCALE_BITS) << 8) * freq;
-        while self.state >= x_max { self.out.push((self.state & 0xFF) as u8); self.state >>= 8; }
+        while self.state >= x_max {
+            self.out.push((self.state & 0xFF) as u8);
+            self.state >>= 8;
+        }
         self.state = (self.state / freq) * RANS_SCALE + (self.state % freq) + start;
     }
     fn finish(mut self) -> Vec<u8> {
@@ -527,8 +599,12 @@ impl RansEncoder {
 }
 
 fn rans_decode_stream<F>(payload: &[u8], count: usize, mut decode_one: F) -> io::Result<Vec<u8>>
-where F: FnMut(u32) -> (u8, RansSymbol) {
-    if payload.len() < 4 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short rANS")); }
+where
+    F: FnMut(u32) -> (u8, RansSymbol),
+{
+    if payload.len() < 4 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short rANS"));
+    }
     let mut state = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let stream = &payload[4..];
     let (mut pos, mut out) = (0usize, Vec::with_capacity(count));
@@ -538,7 +614,13 @@ where F: FnMut(u32) -> (u8, RansSymbol) {
         out.push(sym);
         state = s.freq * (state >> RANS_SCALE_BITS) + cum - s.start;
         while state < RANS_L {
-            let b = if pos < stream.len() { let v = stream[pos]; pos += 1; v } else { 0 };
+            let b = if pos < stream.len() {
+                let v = stream[pos];
+                pos += 1;
+                v
+            } else {
+                0
+            };
             state = (state << 8) | (b as u32);
         }
     }
@@ -561,11 +643,17 @@ fn normalize_freqs_u16(counts: &[u64], alpha_size: usize) -> Vec<u32> {
     }
     while sum < RANS_SCALE {
         let best = (0..alpha_size).max_by_key(|&i| counts[i]).unwrap();
-        freqs[best] += 1; sum += 1;
+        freqs[best] += 1;
+        sum += 1;
     }
     while sum > RANS_SCALE {
         let best = (0..alpha_size).max_by_key(|&i| freqs[i]).unwrap();
-        if freqs[best] > 1 { freqs[best] -= 1; sum -= 1; } else { break; }
+        if freqs[best] > 1 {
+            freqs[best] -= 1;
+            sum -= 1;
+        } else {
+            break;
+        }
     }
     freqs
 }
@@ -573,13 +661,18 @@ fn normalize_freqs_u16(counts: &[u64], alpha_size: usize) -> Vec<u32> {
 fn build_cdf_vec(freqs: &[u32]) -> Vec<u32> {
     let mut cdf = Vec::with_capacity(freqs.len() + 1);
     let mut acc = 0u32;
-    for &f in freqs { cdf.push(acc); acc += f; }
+    for &f in freqs {
+        cdf.push(acc);
+        acc += f;
+    }
     cdf.push(acc);
     cdf
 }
 
 fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
-    if symbols.is_empty() { return Vec::new(); }
+    if symbols.is_empty() {
+        return Vec::new();
+    }
     let num_subblocks = (symbols.len() + MT_SUBBLOCK_SIZE - 1) / MT_SUBBLOCK_SIZE;
     let num_tables = MT_NUM_TABLES.min(num_subblocks.max(1));
     let mut table_counts = vec![vec![0u64; MT_ALPHABET_SIZE]; num_tables];
@@ -587,24 +680,49 @@ fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
     for (sb, sel) in selectors.iter_mut().enumerate() {
         let t = (sb * num_tables) / num_subblocks;
         *sel = t as u8;
-        let (s, e) = (sb * MT_SUBBLOCK_SIZE, ((sb + 1) * MT_SUBBLOCK_SIZE).min(symbols.len()));
-        for &sym in &symbols[s..e] { table_counts[t][sym as usize] += 1; }
+        let (s, e) = (
+            sb * MT_SUBBLOCK_SIZE,
+            ((sb + 1) * MT_SUBBLOCK_SIZE).min(symbols.len()),
+        );
+        for &sym in &symbols[s..e] {
+            table_counts[t][sym as usize] += 1;
+        }
     }
-    let mut table_freqs: Vec<Vec<u32>> = table_counts.iter().map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE)).collect();
+    let mut table_freqs: Vec<Vec<u32>> = table_counts
+        .iter()
+        .map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE))
+        .collect();
     for _ in 0..3 {
-        let costs: Vec<Vec<f32>> = table_freqs.iter().map(|f| f.iter().map(|&v| -((v as f32) / (RANS_SCALE as f32)).log2()).collect()).collect();
+        let costs: Vec<Vec<f32>> = table_freqs
+            .iter()
+            .map(|f| {
+                f.iter()
+                    .map(|&v| -((v as f32) / (RANS_SCALE as f32)).log2())
+                    .collect()
+            })
+            .collect();
         let mut new_counts = vec![vec![0u64; MT_ALPHABET_SIZE]; num_tables];
         for (sb, sel) in selectors.iter_mut().enumerate() {
-            let (s, e) = (sb * MT_SUBBLOCK_SIZE, ((sb + 1) * MT_SUBBLOCK_SIZE).min(symbols.len()));
-            let best_t = (0..num_tables).min_by(|&t1, &t2| {
-                let c1: f32 = symbols[s..e].iter().map(|&sym| costs[t1][sym as usize]).sum();
-                let c2: f32 = symbols[s..e].iter().map(|&sym| costs[t2][sym as usize]).sum();
-                c1.total_cmp(&c2)
-            }).unwrap();
+            let (s, e) = (
+                sb * MT_SUBBLOCK_SIZE,
+                ((sb + 1) * MT_SUBBLOCK_SIZE).min(symbols.len()),
+            );
+            let best_t = (0..num_tables)
+                .min_by(|&t1, &t2| {
+                    let c1: f32 = symbols[s..e].iter().map(|&sym| costs[t1][sym as usize]).sum();
+                    let c2: f32 = symbols[s..e].iter().map(|&sym| costs[t2][sym as usize]).sum();
+                    c1.total_cmp(&c2)
+                })
+                .unwrap();
             *sel = best_t as u8;
-            for &sym in &symbols[s..e] { new_counts[best_t][sym as usize] += 1; }
+            for &sym in &symbols[s..e] {
+                new_counts[best_t][sym as usize] += 1;
+            }
         }
-        table_freqs = new_counts.iter().map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE)).collect();
+        table_freqs = new_counts
+            .iter()
+            .map(|c| normalize_freqs_u16(c, MT_ALPHABET_SIZE))
+            .collect();
     }
     let table_cdfs: Vec<Vec<u32>> = table_freqs.iter().map(|f| build_cdf_vec(f)).collect();
     let mut enc = RansEncoder::new(symbols.len() + 2048);
@@ -614,23 +732,33 @@ fn multi_table_rans_encode(symbols: &[u16]) -> Vec<u8> {
         enc.encode(table_cdfs[t][s], table_freqs[t][s]);
     }
     let stream = enc.finish();
-    let mut out = Vec::with_capacity(9 + selectors.len() + num_tables * MT_ALPHABET_SIZE * 2 + stream.len());
+    let mut out = Vec::with_capacity(
+        9 + selectors.len() + num_tables * MT_ALPHABET_SIZE * 2 + stream.len(),
+    );
     out.push(num_tables as u8);
     out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
     out.extend_from_slice(&(selectors.len() as u32).to_le_bytes());
     out.extend_from_slice(&selectors);
     for freqs in &table_freqs {
-        for &f in freqs { out.extend_from_slice(&((f - 1).min(u16::MAX as u32) as u16).to_le_bytes()); }
+        for &f in freqs {
+            out.extend_from_slice(&((f - 1).min(u16::MAX as u32) as u16).to_le_bytes());
+        }
     }
     out.extend_from_slice(&stream);
     out
 }
 
 fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
-    if payload.is_empty() { return Ok(Vec::new()); }
-    if payload.len() < 9 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short MT header")); }
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    if payload.len() < 9 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short MT header"));
+    }
     let num_tables = payload[0] as usize;
-    if num_tables == 0 || num_tables > MT_NUM_TABLES { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad MT count")); }
+    if num_tables == 0 || num_tables > MT_NUM_TABLES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad MT count"));
+    }
     let sym_count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let sel_count = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
     let mut off = 9 + sel_count;
@@ -649,7 +777,9 @@ fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
             freqs.push(f);
             sum += f;
         }
-        if sum != RANS_SCALE { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad MT sum")); }
+        if sum != RANS_SCALE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad MT sum"));
+        }
         table_cdfs.push(build_cdf_vec(&freqs));
         table_freqs.push(freqs);
     }
@@ -658,15 +788,31 @@ fn multi_table_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
     let bytes = &stream[4..];
     let (mut pos, mut out) = (0usize, Vec::with_capacity(sym_count));
     for idx in 0..sym_count {
-        let t = *selectors.get(idx / MT_SUBBLOCK_SIZE).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad MT sel"))? as usize;
+        let t = *selectors
+            .get(idx / MT_SUBBLOCK_SIZE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad MT sel"))?
+            as usize;
         let cum = state & (RANS_SCALE - 1);
         let cdf = &table_cdfs[t];
         let (mut lo, mut hi) = (0usize, MT_ALPHABET_SIZE);
-        while lo + 1 < hi { let mid = (lo + hi) >> 1; if cdf[mid] <= cum { lo = mid; } else { hi = mid; } }
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf[mid] <= cum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
         out.push(lo as u16);
         state = table_freqs[t][lo] * (state >> RANS_SCALE_BITS) + cum - cdf[lo];
         while state < RANS_L {
-            let b = if pos < bytes.len() { let v = bytes[pos]; pos += 1; v } else { 0 };
+            let b = if pos < bytes.len() {
+                let v = bytes[pos];
+                pos += 1;
+                v
+            } else {
+                0
+            };
             state = (state << 8) | (b as u32);
         }
     }
@@ -679,7 +825,11 @@ fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
     } else {
         let ent = shannon_entropy(raw);
         let delta = delta_encode(raw);
-        if ent > 2.0 && shannon_entropy(&delta) + 0.15 < ent { (2u8, delta) } else { (0u8, raw.to_vec()) }
+        if ent > 2.0 && shannon_entropy(&delta) + 0.15 < ent {
+            (2u8, delta)
+        } else {
+            (0u8, raw.to_vec())
+        }
     };
     let num_blocks = (stage1_data.len() + BWT_BLOCK_SIZE - 1) / BWT_BLOCK_SIZE;
     let mut out = Vec::with_capacity(stage1_data.len() / 2 + 64);
@@ -687,7 +837,10 @@ fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
     out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
     for b_idx in 0..num_blocks {
-        let (s, e) = (b_idx * BWT_BLOCK_SIZE, ((b_idx + 1) * BWT_BLOCK_SIZE).min(stage1_data.len()));
+        let (s, e) = (
+            b_idx * BWT_BLOCK_SIZE,
+            ((b_idx + 1) * BWT_BLOCK_SIZE).min(stage1_data.len()),
+        );
         let block = &stage1_data[s..e];
         let (bwt_col, primary_idx) = bwt_encode(block);
         let coded = multi_table_rans_encode(&mtf_rle0_encode(&bwt_col));
@@ -700,25 +853,45 @@ fn compress_bwt_wrt_chunk(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u8>> {
-    if payload.len() < 9 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT hdr")); }
+    if payload.len() < 9 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT hdr"));
+    }
     let stage1_tag = payload[0];
     let stage1_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let num_blocks = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
     let mut off = 9usize;
     let mut stage1_data = Vec::with_capacity(stage1_len);
     for _ in 0..num_blocks {
-        if off + 12 > payload.len() { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT blk")); }
-        let block_len = u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]]) as usize;
-        let primary_idx = u32::from_le_bytes([payload[off + 4], payload[off + 5], payload[off + 6], payload[off + 7]]);
-        let coded_len = u32::from_le_bytes([payload[off + 8], payload[off + 9], payload[off + 10], payload[off + 11]]) as usize;
+        if off + 12 > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT blk"));
+        }
+        let block_len =
+            u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]])
+                as usize;
+        let primary_idx = u32::from_le_bytes([
+            payload[off + 4],
+            payload[off + 5],
+            payload[off + 6],
+            payload[off + 7],
+        ]);
+        let coded_len = u32::from_le_bytes([
+            payload[off + 8],
+            payload[off + 9],
+            payload[off + 10],
+            payload[off + 11],
+        ]) as usize;
         off += 12;
-        if off + coded_len > payload.len() { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT payload")); }
+        if off + coded_len > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT payload"));
+        }
         let rle = multi_table_rans_decode(&payload[off..off + coded_len])?;
         off += coded_len;
         let bwt_col = mtf_rle0_decode(&rle, block_len)?;
         stage1_data.extend_from_slice(&bwt_decode(&bwt_col, primary_idx)?);
     }
-    if stage1_data.len() != stage1_len { return Err(io::Error::new(io::ErrorKind::InvalidData, "Stage1 len")); }
+    if stage1_data.len() != stage1_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Stage1 len"));
+    }
     match stage1_tag {
         0 => Ok(stage1_data),
         1 => wrt_decode(&stage1_data, orig_len),
@@ -737,103 +910,217 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     while i < input.len() {
         if input[i] == ESCAPE_BYTE {
             i += 1;
-            let code = *input.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
-            if code == 0 { out.push(ESCAPE_BYTE); }
-            else { out.extend_from_slice(TEXT_TOKENS.get((code - 1) as usize).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad tok"))?); }
+            let code = *input
+                .get(i)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
+            if code == 0 {
+                out.push(ESCAPE_BYTE);
+            } else {
+                out.extend_from_slice(
+                    TEXT_TOKENS
+                        .get((code - 1) as usize)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad tok"))?,
+                );
+            }
             i += 1;
-        } else { out.push(input[i]); i += 1; }
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
     }
-    (out.len() == expected_len).then_some(out).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Fold len"))
+    (out.len() == expected_len)
+        .then_some(out)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Fold len"))
 }
 
 fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-    if data.len() < 2 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WORD_FAST")); }
+    if data.len() < 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WORD_FAST"));
+    }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
     let mut dict = Vec::with_capacity(count);
     for _ in 0..count {
-        let len = *data.get(off).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc dict"))? as usize;
+        let len = *data
+            .get(off)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc dict"))? as usize;
         off += 1;
-        dict.push(data.get(off..off + len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc tok"))?);
+        dict.push(
+            data.get(off..off + len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc tok"))?,
+        );
         off += len;
     }
-    let body_len = u32::from_le_bytes(data.get(off..off + 4).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body len"))?.try_into().unwrap()) as usize;
+    let body_len = u32::from_le_bytes(
+        data.get(off..off + 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body len"))?
+            .try_into()
+            .unwrap(),
+    ) as usize;
     off += 4;
-    let body = data.get(off..off + body_len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body"))?;
+    let body = data
+        .get(off..off + body_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body"))?;
     let mut out = Vec::with_capacity(expected_len);
     let mut i = 0usize;
     while i < body.len() {
         if body[i] == ESCAPE_BYTE {
             i += 1;
-            let code = *body.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
-            if code == 0 { out.push(ESCAPE_BYTE); i += 1; }
-            else if code < 128 { out.extend_from_slice(dict.get((code - 1) as usize).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad idx"))?); i += 1; }
-            else {
+            let code = *body
+                .get(i)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
+            if code == 0 {
+                out.push(ESCAPE_BYTE);
+                i += 1;
+            } else if code < 128 {
+                out.extend_from_slice(
+                    dict.get((code - 1) as usize)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad idx"))?,
+                );
+                i += 1;
+            } else {
                 let hi = (code - 128) as usize;
                 i += 1;
-                let lo = *body.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc t2"))? as usize;
-                if lo == 0 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad t2")); }
-                out.extend_from_slice(dict.get(WORD_TIER1_MAX + hi * 255 + (lo - 1)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad t2 idx"))?);
+                let lo = *body
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc t2"))?
+                    as usize;
+                if lo == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad t2"));
+                }
+                out.extend_from_slice(
+                    dict.get(WORD_TIER1_MAX + hi * 255 + (lo - 1))
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad t2 idx"))?,
+                );
                 i += 1;
             }
-        } else { out.push(body[i]); i += 1; }
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
     }
-    (out.len() == expected_len).then_some(out).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WORD_FAST length mismatch"))
+    (out.len() == expected_len)
+        .then_some(out)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WORD_FAST length mismatch"))
 }
 
 fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-    if data.len() < 2 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty DICT_CM")); }
+    if data.len() < 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty DICT_CM"));
+    }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
     let mut dict = Vec::with_capacity(count);
     for _ in 0..count {
-        let len = *data.get(off).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc dict"))? as usize;
+        let len = *data
+            .get(off)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc dict"))? as usize;
         off += 1;
-        dict.push(data.get(off..off + len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc tok"))?);
+        dict.push(
+            data.get(off..off + len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc tok"))?,
+        );
         off += len;
     }
-    let body_len = u32::from_le_bytes(data.get(off..off + 4).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc len"))?.try_into().unwrap()) as usize;
+    let body_len = u32::from_le_bytes(
+        data.get(off..off + 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc len"))?
+            .try_into()
+            .unwrap(),
+    ) as usize;
     off += 4;
-    let body = data.get(off..off + body_len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body"))?;
+    let body = data
+        .get(off..off + body_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc body"))?;
     let mut out = Vec::with_capacity(expected_len);
     let mut i = 0usize;
     while i < body.len() {
         if body[i] == ESCAPE_BYTE {
             i += 1;
-            let code = *body.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
-            if code == 0 { out.push(ESCAPE_BYTE); i += 1; }
-            else if code < 128 { out.extend_from_slice(dict.get((code - 1) as usize).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad idx"))?); i += 1; }
-            else {
+            let code = *body
+                .get(i)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc esc"))?;
+            if code == 0 {
+                out.push(ESCAPE_BYTE);
+                i += 1;
+            } else if code < 128 {
+                out.extend_from_slice(
+                    dict.get((code - 1) as usize)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad idx"))?,
+                );
+                i += 1;
+            } else {
                 let hi = (code - 128) as usize;
                 i += 1;
-                let lo = *body.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc t2"))? as usize;
-                out.extend_from_slice(dict.get(DYN_DICT_TIER1 + (hi << 8) + lo).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad t2"))?);
+                let lo = *body
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Trunc t2"))?
+                    as usize;
+                out.extend_from_slice(
+                    dict.get(DYN_DICT_TIER1 + (hi << 8) + lo)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Bad t2"))?,
+                );
                 i += 1;
             }
-        } else { out.push(body[i]); i += 1; }
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
     }
-    (out.len() == expected_len).then_some(out).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "DICT_CM len"))
+    (out.len() == expected_len)
+        .then_some(out)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "DICT_CM len"))
 }
 
 fn delta_encode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut prev = 0u8;
-    for &b in input { out.push(b.wrapping_sub(prev)); prev = b; }
-    out
-}
-fn delta_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut prev = 0u8;
-    for &d in input { prev = prev.wrapping_add(d); out.push(prev); }
+    for &b in input {
+        out.push(b.wrapping_sub(prev));
+        prev = b;
+    }
     out
 }
 
-struct LzTokenStream { literals: Vec<u8>, token_types: Vec<u8>, match_lens: Vec<u16>, match_dists: Vec<u32>, literal_count: u32, match_count: u32 }
-struct FastLzMatcher { head: Vec<i32>, prev: Vec<i32>, hash_mask: usize, chain_limit: usize }
+fn delta_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut prev = 0u8;
+    for &d in input {
+        prev = prev.wrapping_add(d);
+        out.push(prev);
+    }
+    out
+}
+
+struct LzTokenStream {
+    literals: Vec<u8>,
+    token_types: Vec<u8>,
+    match_lens: Vec<u16>,
+    match_dists: Vec<u32>,
+    literal_count: u32,
+    match_count: u32,
+}
+
+struct FastLzMatcher {
+    head: Vec<i32>,
+    prev: Vec<i32>,
+    hash_mask: usize,
+    chain_limit: usize,
+}
+
 impl FastLzMatcher {
     fn new(ultra: bool) -> Self {
         let bits = if ultra { LZ_HASH_BITS } else { 20 };
-        Self { head: vec![-1; 1usize << bits], prev: vec![-1; CHUNK_SIZE], hash_mask: (1usize << bits) - 1, chain_limit: if ultra { LZ_CHAIN_LIMIT_ULTRA } else { LZ_CHAIN_LIMIT_STD } }
+        Self {
+            head: vec![-1; 1usize << bits],
+            prev: vec![-1; CHUNK_SIZE],
+            hash_mask: (1usize << bits) - 1,
+            chain_limit: if ultra {
+                LZ_CHAIN_LIMIT_ULTRA
+            } else {
+                LZ_CHAIN_LIMIT_STD
+            },
+        }
     }
     #[inline]
     fn hash4(&self, data: &[u8], pos: usize) -> usize {
@@ -843,25 +1130,46 @@ impl FastLzMatcher {
     fn compress_lz77(&mut self, data: &[u8]) -> LzTokenStream {
         let n = data.len();
         self.head.fill(-1);
-        self.prev[..n.min(self.prev.len())].fill(-1);
-        let mut out = LzTokenStream { literals: Vec::with_capacity(n / 2), token_types: Vec::with_capacity(n / 2), match_lens: Vec::new(), match_dists: Vec::new(), literal_count: 0, match_count: 0 };
+        let prev_len = self.prev.len();
+        self.prev[..n.min(prev_len)].fill(-1);
+        let mut out = LzTokenStream {
+            literals: Vec::with_capacity(n / 2),
+            token_types: Vec::with_capacity(n / 2),
+            match_lens: Vec::new(),
+            match_dists: Vec::new(),
+            literal_count: 0,
+            match_count: 0,
+        };
         let mut pos = 0usize;
         while pos + LZ_MIN_MATCH <= n {
             let h = self.hash4(data, pos);
-            let (mut cand, mut best_len, mut best_dist, mut steps) = (self.head[h], 0usize, 0usize, 0usize);
+            let (mut cand, mut best_len, mut best_dist, mut steps) =
+                (self.head[h], 0usize, 0usize, 0usize);
             while cand >= 0 && steps < self.chain_limit {
                 let cp = cand as usize;
                 let dist = pos - cp;
-                if dist == 0 || dist > LZ_MAX_DIST { break; }
+                if dist == 0 || dist > LZ_MAX_DIST {
+                    break;
+                }
                 if pos + best_len < n && data[cp + best_len] == data[pos + best_len] {
                     let max_len = (n - pos).min(LZ_MAX_MATCH);
                     let mut len = 0usize;
-                    while len < max_len && data[cp + len] == data[pos + len] { len += 1; }
-                    if len >= LZ_MIN_MATCH && len > best_len { best_len = len; best_dist = dist; if len == LZ_MAX_MATCH { break; } }
+                    while len < max_len && data[cp + len] == data[pos + len] {
+                        len += 1;
+                    }
+                    if len >= LZ_MIN_MATCH && len > best_len {
+                        best_len = len;
+                        best_dist = dist;
+                        if len == LZ_MAX_MATCH {
+                            break;
+                        }
+                    }
                 }
-                cand = self.prev[cp]; steps += 1;
+                cand = self.prev[cp];
+                steps += 1;
             }
-            self.prev[pos] = self.head[h]; self.head[h] = pos as i32;
+            self.prev[pos] = self.head[h];
+            self.head[h] = pos as i32;
             if best_len >= LZ_MIN_MATCH {
                 out.token_types.push(1);
                 out.match_lens.push((best_len - LZ_MIN_MATCH) as u16);
@@ -869,51 +1177,93 @@ impl FastLzMatcher {
                 out.match_count += 1;
                 for p in (pos + 1)..(pos + best_len).min(n.saturating_sub(3)) {
                     let hp = self.hash4(data, p);
-                    self.prev[p] = self.head[hp]; self.head[hp] = p as i32;
+                    self.prev[p] = self.head[hp];
+                    self.head[hp] = p as i32;
                 }
                 pos += best_len;
             } else {
-                out.token_types.push(0); out.literals.push(data[pos]); out.literal_count += 1; pos += 1;
+                out.token_types.push(0);
+                out.literals.push(data[pos]);
+                out.literal_count += 1;
+                pos += 1;
             }
         }
-        while pos < n { out.token_types.push(0); out.literals.push(data[pos]); out.literal_count += 1; pos += 1; }
+        while pos < n {
+            out.token_types.push(0);
+            out.literals.push(data[pos]);
+            out.literal_count += 1;
+            pos += 1;
+        }
         out
     }
 }
 
 fn encode_order1_rans(data: &[u8]) -> Vec<u8> {
-    if data.is_empty() { return Vec::new(); }
+    if data.is_empty() {
+        return Vec::new();
+    }
     let mut counts = [0u64; 256];
-    for &b in data { counts[b as usize] += 1; }
+    for &b in data {
+        counts[b as usize] += 1;
+    }
     let norm = normalize_freqs_u16(&counts, 256);
-    let mut freqs = [1u32; 256]; freqs.copy_from_slice(&norm);
+    let mut freqs = [1u32; 256];
+    freqs.copy_from_slice(&norm);
     let mut cdf = [0u32; 257];
     let mut acc = 0u32;
-    for i in 0..256 { cdf[i] = acc; acc += freqs[i]; }
+    for i in 0..256 {
+        cdf[i] = acc;
+        acc += freqs[i];
+    }
     cdf[256] = acc;
     let mut enc = RansEncoder::new(data.len() + 1024);
-    for &sym in data.iter().rev() { let s = sym as usize; enc.encode(cdf[s], freqs[s]); }
+    for &sym in data.iter().rev() {
+        let s = sym as usize;
+        enc.encode(cdf[s], freqs[s]);
+    }
     let stream = enc.finish();
     let mut out = Vec::with_capacity(512 + stream.len());
-    for &f in &freqs { out.extend_from_slice(&((f - 1).min(u16::MAX as u32) as u16).to_le_bytes()); }
+    for &f in &freqs {
+        out.extend_from_slice(&((f - 1).min(u16::MAX as u32) as u16).to_le_bytes());
+    }
     out.extend_from_slice(&stream);
     out
 }
 
 fn decode_order1_rans(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-    if expected_len == 0 { return Ok(Vec::new()); }
-    if payload.len() < 516 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short rANS")); }
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    if payload.len() < 516 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short rANS"));
+    }
     let mut freqs = [1u32; 256];
     let mut sum = 0u32;
-    for i in 0..256 { let f = (u16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]) as u32) + 1; freqs[i] = f; sum += f; }
-    if sum != RANS_SCALE { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad rANS sum")); }
+    for i in 0..256 {
+        let f = (u16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]) as u32) + 1;
+        freqs[i] = f;
+        sum += f;
+    }
+    if sum != RANS_SCALE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad rANS sum"));
+    }
     let mut cdf = [0u32; 257];
     let mut acc = 0u32;
-    for i in 0..256 { cdf[i] = acc; acc += freqs[i]; }
+    for i in 0..256 {
+        cdf[i] = acc;
+        acc += freqs[i];
+    }
     cdf[256] = acc;
     rans_decode_stream(&payload[512..], expected_len, |cum| {
         let (mut lo, mut hi) = (0usize, 256usize);
-        while lo + 1 < hi { let mid = (lo + hi) >> 1; if cdf[mid] <= cum { lo = mid; } else { hi = mid; } }
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf[mid] <= cum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
         (lo as u8, RansSymbol { start: cdf[lo], freq: freqs[lo] })
     })
 }
@@ -923,20 +1273,30 @@ fn encode_hybrid_fast_payload(stream: &LzTokenStream) -> Vec<u8> {
     let lits_enc = encode_order1_rans(&stream.literals);
     let lens_bytes: Vec<u8> = stream.match_lens.iter().flat_map(|l| l.to_le_bytes()).collect();
     let dists_bytes: Vec<u8> = stream.match_dists.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let (lens_enc, dists_enc) = (encode_order1_rans(&lens_bytes), encode_order1_rans(&dists_bytes));
-    let mut out = Vec::with_capacity(24 + types_enc.len() + lits_enc.len() + lens_enc.len() + dists_enc.len());
+    let (lens_enc, dists_enc) = (
+        encode_order1_rans(&lens_bytes),
+        encode_order1_rans(&dists_bytes),
+    );
+    let mut out = Vec::with_capacity(
+        24 + types_enc.len() + lits_enc.len() + lens_enc.len() + dists_enc.len(),
+    );
     out.extend_from_slice(&stream.literal_count.to_le_bytes());
     out.extend_from_slice(&stream.match_count.to_le_bytes());
     out.extend_from_slice(&(types_enc.len() as u32).to_le_bytes());
     out.extend_from_slice(&(lits_enc.len() as u32).to_le_bytes());
     out.extend_from_slice(&(lens_enc.len() as u32).to_le_bytes());
     out.extend_from_slice(&(dists_enc.len() as u32).to_le_bytes());
-    out.extend_from_slice(&types_enc); out.extend_from_slice(&lits_enc); out.extend_from_slice(&lens_enc); out.extend_from_slice(&dists_enc);
+    out.extend_from_slice(&types_enc);
+    out.extend_from_slice(&lits_enc);
+    out.extend_from_slice(&lens_enc);
+    out.extend_from_slice(&dists_enc);
     out
 }
 
 fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-    if payload.len() < 24 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Short HF")); }
+    if payload.len() < 24 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short HF"));
+    }
     let lit_count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     let match_count = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
     let lens = [
@@ -946,60 +1306,164 @@ fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result
         u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize,
     ];
     let mut off = 24usize;
-    let token_types = decode_order1_rans(&payload[off..off + lens[0]], lit_count + match_count)?; off += lens[0];
-    let literals = decode_order1_rans(&payload[off..off + lens[1]], lit_count)?; off += lens[1];
-    let lens_bytes = decode_order1_rans(&payload[off..off + lens[2]], match_count * 2)?; off += lens[2];
+    let token_types = decode_order1_rans(&payload[off..off + lens[0]], lit_count + match_count)?;
+    off += lens[0];
+    let literals = decode_order1_rans(&payload[off..off + lens[1]], lit_count)?;
+    off += lens[1];
+    let lens_bytes = decode_order1_rans(&payload[off..off + lens[2]], match_count * 2)?;
+    off += lens[2];
     let dists_bytes = decode_order1_rans(&payload[off..off + lens[3]], match_count * 4)?;
     let (mut out, mut li, mut mi) = (Vec::with_capacity(expected_len), 0usize, 0usize);
     for &t in &token_types {
-        if t == 0 { out.push(literals[li]); li += 1; }
-        else {
-            let mlen = u16::from_le_bytes([lens_bytes[mi * 2], lens_bytes[mi * 2 + 1]]) as usize + LZ_MIN_MATCH;
-            let dist = (u32::from_le_bytes([dists_bytes[mi * 4], dists_bytes[mi * 4 + 1], dists_bytes[mi * 4 + 2], dists_bytes[mi * 4 + 3]]) as usize) + 1;
+        if t == 0 {
+            out.push(literals[li]);
+            li += 1;
+        } else {
+            let mlen =
+                u16::from_le_bytes([lens_bytes[mi * 2], lens_bytes[mi * 2 + 1]]) as usize
+                    + LZ_MIN_MATCH;
+            let dist = (u32::from_le_bytes([
+                dists_bytes[mi * 4],
+                dists_bytes[mi * 4 + 1],
+                dists_bytes[mi * 4 + 2],
+                dists_bytes[mi * 4 + 3],
+            ]) as usize)
+                + 1;
             mi += 1;
-            if dist == 0 || dist > out.len() { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad dist")); }
-            for _ in 0..mlen { let b = out[out.len() - dist]; out.push(b); }
+            if dist == 0 || dist > out.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad dist"));
+            }
+            for _ in 0..mlen {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
         }
     }
-    (out.len() == expected_len).then_some(out).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HF len"))
+    (out.len() == expected_len)
+        .then_some(out)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HF len"))
 }
 
 // Legacy PAQ stubs for backward compatibility with flags 4..=6
-#[derive(Clone, Copy, Default)] struct CtxSlot { c0: u16, c1: u16, tag: u32 }
-#[derive(Clone, Copy)] struct SseSlot { p: u16, count: u16 }
-struct ContextModel { tables: Vec<Vec<CtxSlot>>, order_mask: usize, weights: [i32; NUM_ORDERS], sse: Box<[SseSlot; 1024]>, squash: Box<[u16; 4096]>, stretch: Box<[i16; 4096]> }
+#[derive(Clone, Copy, Default)]
+struct CtxSlot {
+    #[allow(dead_code)]
+    c0: u16,
+    #[allow(dead_code)]
+    c1: u16,
+    #[allow(dead_code)]
+    tag: u32,
+}
+#[derive(Clone, Copy)]
+struct SseSlot {
+    #[allow(dead_code)]
+    p: u16,
+    #[allow(dead_code)]
+    count: u16,
+}
+struct ContextModel {
+    #[allow(dead_code)]
+    tables: Vec<Vec<CtxSlot>>,
+    #[allow(dead_code)]
+    order_mask: usize,
+    #[allow(dead_code)]
+    weights: [i32; NUM_ORDERS],
+    #[allow(dead_code)]
+    sse: Box<[SseSlot; 1024]>,
+    #[allow(dead_code)]
+    squash: Box<[u16; 4096]>,
+    #[allow(dead_code)]
+    stretch: Box<[i16; 4096]>,
+}
 impl ContextModel {
     fn new(ultra: bool) -> Self {
-        let slots = if ultra { ULTRA_ORDER_SLOTS } else { STD_ORDER_SLOTS };
+        let slots = if ultra {
+            ULTRA_ORDER_SLOTS
+        } else {
+            STD_ORDER_SLOTS
+        };
         let squash = Box::new([2048u16; 4096]);
         let stretch = Box::new([0i16; 4096]);
-        Self { tables: (0..NUM_ORDERS).map(|_| vec![CtxSlot::default(); slots]).collect(), order_mask: slots - 1, weights: [256; NUM_ORDERS], sse: Box::new([SseSlot { p: 2048, count: 0 }; 1024]), squash, stretch }
+        Self {
+            tables: (0..NUM_ORDERS)
+                .map(|_| vec![CtxSlot::default(); slots])
+                .collect(),
+            order_mask: slots - 1,
+            weights: [256; NUM_ORDERS],
+            sse: Box::new([SseSlot { p: 2048, count: 0 }; 1024]),
+            squash,
+            stretch,
+        }
     }
-    fn reset(&mut self) {}
 }
-struct MatchModel { head: Vec<i32>, chain: Vec<i32>, mask: usize }
+struct MatchModel {
+    #[allow(dead_code)]
+    head: Vec<i32>,
+    #[allow(dead_code)]
+    chain: Vec<i32>,
+    #[allow(dead_code)]
+    mask: usize,
+}
 impl MatchModel {
-    fn new(ultra: bool) -> Self { let win = if ultra { ULTRA_MATCH_WIN } else { STD_MATCH_WIN }; Self { head: vec![-1; win], chain: vec![-1; win], mask: win - 1 } }
-    fn reset(&mut self) {}
+    fn new(ultra: bool) -> Self {
+        let win = if ultra {
+            ULTRA_MATCH_WIN
+        } else {
+            STD_MATCH_WIN
+        };
+        Self {
+            head: vec![-1; win],
+            chain: vec![-1; win],
+            mask: win - 1,
+        }
+    }
 }
-fn entropy_decode_bytes(_p: &[u8], _n: usize, _m: &mut ContextModel, _mm: &mut MatchModel) -> Vec<u8> { Vec::new() }
+fn entropy_decode_bytes(
+    _p: &[u8],
+    _n: usize,
+    _m: &mut ContextModel,
+    _mm: &mut MatchModel,
+) -> Vec<u8> {
+    Vec::new()
+}
 
 // ============================================================================
 // CHUNK COMPRESSOR / DECOMPRESSOR (FLAG_BWT_WRT = 7 DEFAULT)
 // ============================================================================
 
-struct CompressedChunk { flags: u8, orig_len: u32, crc: u32, payload: Vec<u8> }
+struct CompressedChunk {
+    flags: u8,
+    orig_len: u32,
+    crc: u32,
+    payload: Vec<u8>,
+}
 
 fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> CompressedChunk {
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
-    if raw.len() < 32 { return CompressedChunk { flags: FLAG_STORE, orig_len, crc, payload: raw.to_vec() }; }
+    if raw.len() < 32 {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
+    }
 
     if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&unwrapped));
         let mut p = Vec::with_capacity(5 + coded.len());
-        p.push(1u8); p.extend_from_slice(&(unwrapped.len() as u32).to_le_bytes()); p.extend_from_slice(&coded);
-        if p.len() < raw.len() { return CompressedChunk { flags: FLAG_ZLIB_UNWRAP, orig_len, crc, payload: p }; }
+        p.push(1u8);
+        p.extend_from_slice(&(unwrapped.len() as u32).to_le_bytes());
+        p.extend_from_slice(&coded);
+        if p.len() < raw.len() {
+            return CompressedChunk {
+                flags: FLAG_ZLIB_UNWRAP,
+                orig_len,
+                crc,
+                payload: p,
+            };
+        }
     }
 
     let ent = shannon_entropy(raw);
@@ -1007,64 +1471,142 @@ fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> Compressed
         let delta = delta_encode(raw);
         if shannon_entropy(&delta) + 0.5 < ent {
             let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
-            if coded.len() < raw.len() { return CompressedChunk { flags: FLAG_DELTA, orig_len, crc, payload: coded }; }
+            if coded.len() < raw.len() {
+                return CompressedChunk {
+                    flags: FLAG_DELTA,
+                    orig_len,
+                    crc,
+                    payload: coded,
+                };
+            }
         }
     }
 
-    if ent >= HIGH_ENTROPY_THRESHOLD { return CompressedChunk { flags: FLAG_STORE, orig_len, crc, payload: raw.to_vec() }; }
+    if ent >= HIGH_ENTROPY_THRESHOLD {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
+    }
 
     if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
         let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
         let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(sample));
-        if coded.len() * 100 >= sample.len() * 99 { return CompressedChunk { flags: FLAG_STORE, orig_len, crc, payload: raw.to_vec() }; }
+        if coded.len() * 100 >= sample.len() * 99 {
+            return CompressedChunk {
+                flags: FLAG_STORE,
+                orig_len,
+                crc,
+                payload: raw.to_vec(),
+            };
+        }
     }
 
     // Primary default pipeline for text/compressible & --ultra: FLAG_BWT_WRT = 7
     if let Some(payload) = compress_bwt_wrt_chunk(raw) {
-        return CompressedChunk { flags: FLAG_BWT_WRT, orig_len, crc, payload };
+        return CompressedChunk {
+            flags: FLAG_BWT_WRT,
+            orig_len,
+            crc,
+            payload,
+        };
     }
 
     let coded = encode_hybrid_fast_payload(&lz.compress_lz77(raw));
     let mut p = Vec::with_capacity(5 + coded.len());
-    p.push(0u8); p.extend_from_slice(&(raw.len() as u32).to_le_bytes()); p.extend_from_slice(&coded);
-    if p.len() < raw.len() { CompressedChunk { flags: FLAG_HYBRID_FAST, orig_len, crc, payload: p } }
-    else { CompressedChunk { flags: FLAG_STORE, orig_len, crc, payload: raw.to_vec() } }
+    p.push(0u8);
+    p.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    p.extend_from_slice(&coded);
+    if p.len() < raw.len() {
+        CompressedChunk {
+            flags: FLAG_HYBRID_FAST,
+            orig_len,
+            crc,
+            payload: p,
+        }
+    } else {
+        CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        }
+    }
 }
 
-fn decompress_chunk(flags: u8, orig_len: usize, expected_crc: u32, payload: &[u8], model: &mut ContextModel, matcher: &mut MatchModel) -> io::Result<Vec<u8>> {
+fn decompress_chunk(
+    flags: u8,
+    orig_len: usize,
+    expected_crc: u32,
+    payload: &[u8],
+    model: &mut ContextModel,
+    matcher: &mut MatchModel,
+) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => {
-            if payload.len() != orig_len { return Err(io::Error::new(io::ErrorKind::InvalidData, "STORE len")); }
+            if payload.len() != orig_len {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "STORE len"));
+            }
             payload.to_vec()
         }
         FLAG_BWT_WRT => decompress_bwt_wrt_chunk(payload, orig_len)?,
         FLAG_HYBRID_FAST => {
             let mode_tag = payload[0];
-            let stage1_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            let stage1_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
             let stage1_data = decode_hybrid_fast_payload(&payload[5..], stage1_len)?;
-            match mode_tag { 0 => stage1_data, 1 => fast_word_decode(&stage1_data, orig_len)?, 2 => delta_decode(&stage1_data), _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad HF tag")) }
+            match mode_tag {
+                0 => stage1_data,
+                1 => fast_word_decode(&stage1_data, orig_len)?,
+                2 => delta_decode(&stage1_data),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad HF tag")),
+            }
         }
         FLAG_TEXT_FOLD => {
-            let folded_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-            text_fold_decode(&decode_hybrid_fast_payload(&payload[5..], folded_len)?, orig_len)?
+            let folded_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            text_fold_decode(
+                &decode_hybrid_fast_payload(&payload[5..], folded_len)?,
+                orig_len,
+            )?
         }
         FLAG_DELTA => delta_decode(&decode_hybrid_fast_payload(payload, orig_len)?),
         FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
         FLAG_DICT_CM => {
-            let d_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-            dyn_dict_decode(&entropy_decode_bytes(&payload[4..], d_len, model, matcher), orig_len)?
+            let d_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            dyn_dict_decode(
+                &entropy_decode_bytes(&payload[4..], d_len, model, matcher),
+                orig_len,
+            )?
         }
         FLAG_ZLIB_UNWRAP => {
             let sub_fmt = payload[0];
-            let unw_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-            let unwrapped = if sub_fmt == 1 { decode_hybrid_fast_payload(&payload[5..], unw_len)? }
-            else { entropy_decode_bytes(&payload[4..], u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize, model, matcher) };
+            let unw_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            let unwrapped = if sub_fmt == 1 {
+                decode_hybrid_fast_payload(&payload[5..], unw_len)?
+            } else {
+                entropy_decode_bytes(
+                    &payload[4..],
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize,
+                    model,
+                    matcher,
+                )
+            };
             deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len)?
         }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad flag")),
     };
-    if crc32(&raw) != expected_crc { return Err(io::Error::new(io::ErrorKind::InvalidData, "CRC32 mismatch (corrupted archive)")); }
+    if crc32(&raw) != expected_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CRC32 mismatch (corrupted archive)",
+        ));
+    }
     Ok(raw)
 }
 
@@ -1072,111 +1614,211 @@ fn decompress_chunk(flags: u8, orig_len: usize, expected_crc: u32, payload: &[u8
 // DIRECTORY TREE & CLI
 // ============================================================================
 
-enum DirEntryItem { File { full_path: PathBuf, rel_path: String, size: u64 }, EmptyDir { rel_path: String } }
+enum DirEntryItem {
+    File {
+        full_path: PathBuf,
+        rel_path: String,
+        size: u64,
+    },
+    EmptyDir {
+        rel_path: String,
+    },
+}
 
 fn normalize_rel_path(base: &Path, path: &Path) -> io::Result<String> {
-    let rel = path.strip_prefix(base).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok(rel.components().filter_map(|c| match c { Component::Normal(os) => os.to_str(), _ => None }).collect::<Vec<_>>().join("/"))
+    let rel = path
+        .strip_prefix(base)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok(rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
-    if raw.is_empty() || raw.contains('\0') { return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty path")); }
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty path"));
+    }
     let norm = raw.replace('\\', "/");
-    if norm.starts_with('/') { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Abs path")); }
+    if norm.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Abs path",
+        ));
+    }
     let mut out = PathBuf::new();
     for p in norm.split('/') {
-        if p.is_empty() || p == "." { continue; }
-        if p == ".." || p.contains(':') { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Traversal")); }
+        if p.is_empty() || p == "." {
+            continue;
+        }
+        if p == ".." || p.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Traversal",
+            ));
+        }
         out.push(p);
     }
     Ok(out)
 }
 
-fn collect_dir_entries(base: &Path, cur: &Path, out: &mut Vec<DirEntryItem>) -> io::Result<usize> {
+fn collect_dir_entries(
+    base: &Path,
+    cur: &Path,
+    out: &mut Vec<DirEntryItem>,
+) -> io::Result<usize> {
     let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     let mut count = 0usize;
     for entry in entries {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() { continue; }
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         count += 1;
         if meta.is_dir() {
             if collect_dir_entries(base, &path, out)? == 0 {
-                out.push(DirEntryItem::EmptyDir { rel_path: normalize_rel_path(base, &path)? });
+                let rel_path = normalize_rel_path(base, &path)?;
+                out.push(DirEntryItem::EmptyDir { rel_path });
             }
         } else if meta.is_file() {
-            out.push(DirEntryItem::File { full_path: path, rel_path: normalize_rel_path(base, &path)?, size: meta.len() });
+            let rel_path = normalize_rel_path(base, &path)?;
+            out.push(DirEntryItem::File {
+                full_path: path,
+                rel_path,
+                size: meta.len(),
+            });
         }
     }
     Ok(count)
 }
 
 fn estimate_archive_stream_size(items: &[DirEntryItem]) -> u64 {
-    1 + items.iter().map(|i| match i {
-        DirEntryItem::File { rel_path, size, .. } => 1 + 2 + rel_path.len() as u64 + 8 + *size,
-        DirEntryItem::EmptyDir { rel_path } => 1 + 2 + rel_path.len() as u64,
-    }).sum::<u64>()
+    1 + items
+        .iter()
+        .map(|i| match i {
+            DirEntryItem::File {
+                rel_path, size, ..
+            } => 1 + 2 + rel_path.len() as u64 + 8 + *size,
+            DirEntryItem::EmptyDir { rel_path } => 1 + 2 + rel_path.len() as u64,
+        })
+        .sum::<u64>()
 }
 
-struct ChunkEmitter<'a> { buf: Vec<u8>, seq: usize, tx: &'a mpsc::SyncSender<(usize, Vec<u8>)> }
+struct ChunkEmitter<'a> {
+    buf: Vec<u8>,
+    seq: usize,
+    tx: &'a mpsc::SyncSender<(usize, Vec<u8>)>,
+}
+
 impl<'a> ChunkEmitter<'a> {
     fn push_bytes(&mut self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
             let take = data.len().min(CHUNK_SIZE - self.buf.len());
             self.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.buf.len() == CHUNK_SIZE { self.flush()?; }
+            if self.buf.len() == CHUNK_SIZE {
+                self.flush()?;
+            }
         }
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             let next = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK_SIZE));
-            let seq = self.seq; self.seq += 1;
-            self.tx.send((seq, next)).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Channel closed"))?;
+            let seq = self.seq;
+            self.seq += 1;
+            self.tx
+                .send((seq, next))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Channel closed"))?;
         }
         Ok(())
     }
 }
 
-fn stream_input_into_chunks(input_path: &Path, mode: u8, dir_items: Option<&[DirEntryItem]>, tx: mpsc::SyncSender<(usize, Vec<u8>)>) -> io::Result<u64> {
-    let mut emitter = ChunkEmitter { buf: Vec::with_capacity(CHUNK_SIZE), seq: 0, tx: &tx };
+fn stream_input_into_chunks(
+    input_path: &Path,
+    mode: u8,
+    dir_items: Option<&[DirEntryItem]>,
+    tx: mpsc::SyncSender<(usize, Vec<u8>)>,
+) -> io::Result<u64> {
+    let mut emitter = ChunkEmitter {
+        buf: Vec::with_capacity(CHUNK_SIZE),
+        seq: 0,
+        tx: &tx,
+    };
     let mut total = 0u64;
     let mut io_buf = vec![0u8; IO_BUF_SIZE];
     if mode == MODE_SINGLE_FILE {
         let mut f = BufReader::with_capacity(IO_BUF_SIZE, File::open(input_path)?);
-        loop { let n = f.read(&mut io_buf)?; if n == 0 { break; } emitter.push_bytes(&io_buf[..n])?; total += n as u64; }
+        loop {
+            let n = f.read(&mut io_buf)?;
+            if n == 0 {
+                break;
+            }
+            emitter.push_bytes(&io_buf[..n])?;
+            total += n as u64;
+        }
     } else if let Some(items) = dir_items {
         for item in items {
             match item {
                 DirEntryItem::EmptyDir { rel_path } => {
                     let pb = rel_path.as_bytes();
-                    emitter.push_bytes(&[ENTRY_EMPTY_DIR])?; emitter.push_bytes(&(pb.len() as u16).to_le_bytes())?; emitter.push_bytes(pb)?;
+                    emitter.push_bytes(&[ENTRY_EMPTY_DIR])?;
+                    emitter.push_bytes(&(pb.len() as u16).to_le_bytes())?;
+                    emitter.push_bytes(pb)?;
                     total += 3 + pb.len() as u64;
                 }
-                DirEntryItem::File { full_path, rel_path, size } => {
+                DirEntryItem::File {
+                    full_path,
+                    rel_path,
+                    size,
+                } => {
                     let pb = rel_path.as_bytes();
-                    emitter.push_bytes(&[ENTRY_FILE])?; emitter.push_bytes(&(pb.len() as u16).to_le_bytes())?; emitter.push_bytes(pb)?; emitter.push_bytes(&size.to_le_bytes())?;
+                    emitter.push_bytes(&[ENTRY_FILE])?;
+                    emitter.push_bytes(&(pb.len() as u16).to_le_bytes())?;
+                    emitter.push_bytes(pb)?;
+                    emitter.push_bytes(&size.to_le_bytes())?;
                     total += 11 + pb.len() as u64;
                     let mut f = BufReader::with_capacity(IO_BUF_SIZE, File::open(full_path)?);
-                    loop { let n = f.read(&mut io_buf)?; if n == 0 { break; } emitter.push_bytes(&io_buf[..n])?; total += n as u64; }
+                    loop {
+                        let n = f.read(&mut io_buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        emitter.push_bytes(&io_buf[..n])?;
+                        total += n as u64;
+                    }
                 }
             }
         }
-        emitter.push_bytes(&[ENTRY_END_OF_ARCHIVE])?; total += 1;
+        emitter.push_bytes(&[ENTRY_END_OF_ARCHIVE])?;
+        total += 1;
     }
     emitter.flush()?;
     Ok(total)
 }
 
-fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io::Result<(u64, u64, u8, usize)> {
+fn compress_path(
+    input: &Path,
+    output: &Path,
+    threads: usize,
+    ultra: bool,
+) -> io::Result<(u64, u64, u8, usize)> {
     let meta = fs::metadata(input)?;
     let (mode, dir_items, expected_total) = if meta.is_dir() {
-        let mut items = Vec::new(); collect_dir_entries(input, input, &mut items)?;
+        let mut items = Vec::new();
+        collect_dir_entries(input, input, &mut items)?;
         let est = estimate_archive_stream_size(&items);
         (MODE_DIR_TREE, Some(items), est)
-    } else { (MODE_SINGLE_FILE, None, meta.len()) };
+    } else {
+        (MODE_SINGLE_FILE, None, meta.len())
+    };
     let num_threads = threads.max(1);
     let mut out_file = BufWriter::with_capacity(IO_BUF_SIZE, File::create(output)?);
     out_file.write_all(MAGIC)?;
@@ -1187,55 +1829,98 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(chan_cap);
     let (res_tx, res_rx) = mpsc::sync_channel::<(usize, CompressedChunk)>(chan_cap);
     let shared_rx = Arc::new(Mutex::new(job_rx));
-    let handles: Vec<_> = (0..num_threads).map(|_| {
-        let (rx, tx) = (Arc::clone(&shared_rx), res_tx.clone());
-        thread::spawn(move || {
-            let mut lz = FastLzMatcher::new(ultra);
-            while let Ok((seq, raw)) = rx.lock().unwrap().recv() {
-                if tx.send((seq, compress_chunk(&raw, &mut lz, ultra))).is_err() { break; }
-            }
+    let handles: Vec<_> = (0..num_threads)
+        .map(|_| {
+            let (rx, tx) = (Arc::clone(&shared_rx), res_tx.clone());
+            thread::spawn(move || {
+                let mut lz = FastLzMatcher::new(ultra);
+                while let Ok((seq, raw)) = rx.lock().unwrap().recv() {
+                    if tx.send((seq, compress_chunk(&raw, &mut lz, ultra))).is_err() {
+                        break;
+                    }
+                }
+            })
         })
-    }).collect();
+        .collect();
     drop(res_tx);
     let input_owned = input.to_path_buf();
     let (streamed, chunks_written) = thread::scope(|s| {
-        let prod = s.spawn(|| stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), job_tx));
+        let prod = s.spawn(|| {
+            stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), job_tx)
+        });
         let (mut next_seq, mut reorder, mut count) = (0usize, BTreeMap::new(), 0usize);
         while let Ok((seq, chunk)) = res_rx.recv() {
             reorder.insert(seq, chunk);
             while let Some(c) = reorder.remove(&next_seq) {
-                out_file.write_all(&[c.flags])?; out_file.write_all(&c.orig_len.to_le_bytes())?;
-                out_file.write_all(&(c.payload.len() as u32).to_le_bytes())?; out_file.write_all(&c.crc.to_le_bytes())?;
+                out_file.write_all(&[c.flags])?;
+                out_file.write_all(&c.orig_len.to_le_bytes())?;
+                out_file.write_all(&(c.payload.len() as u32).to_le_bytes())?;
+                out_file.write_all(&c.crc.to_le_bytes())?;
                 out_file.write_all(&c.payload)?;
-                comp_total += 13 + c.payload.len() as u64; next_seq += 1; count += 1;
+                comp_total += 13 + c.payload.len() as u64;
+                next_seq += 1;
+                count += 1;
             }
         }
         Ok::<_, io::Error>((prod.join().unwrap()?, count))
     })?;
-    for h in handles { let _ = h.join(); }
-    out_file.write_all(&[EOS_MARKER])?; out_file.flush()?;
+    for h in handles {
+        let _ = h.join();
+    }
+    out_file.write_all(&[EOS_MARKER])?;
+    out_file.flush()?;
     Ok((streamed, comp_total + 1, mode, chunks_written))
 }
 
 fn read_archive_header<R: Read>(reader: &mut R) -> io::Result<(u8, bool, u64)> {
-    let mut magic = [0u8; 4]; reader.read_exact(&mut magic)?;
-    if &magic != MAGIC { return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad magic")); }
-    let mut mode_b = [0u8; 1]; reader.read_exact(&mut mode_b)?;
-    let mut total_b = [0u8; 8]; reader.read_exact(&mut total_b)?;
-    Ok((mode_b[0] & !ULTRA_MODE_BIT, (mode_b[0] & ULTRA_MODE_BIT) != 0, u64::from_le_bytes(total_b)))
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad magic"));
+    }
+    let mut mode_b = [0u8; 1];
+    reader.read_exact(&mut mode_b)?;
+    let mut total_b = [0u8; 8];
+    reader.read_exact(&mut total_b)?;
+    Ok((
+        mode_b[0] & !ULTRA_MODE_BIT,
+        (mode_b[0] & ULTRA_MODE_BIT) != 0,
+        u64::from_le_bytes(total_b),
+    ))
 }
 
-struct ChunkStreamDecoder<'a, R: Read> { reader: &'a mut R, model: ContextModel, matcher: MatchModel, cur_buf: Vec<u8>, cur_pos: usize, done: bool }
+struct ChunkStreamDecoder<'a, R: Read> {
+    reader: &'a mut R,
+    model: ContextModel,
+    matcher: MatchModel,
+    cur_buf: Vec<u8>,
+    cur_pos: usize,
+    done: bool,
+}
+
 impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
     fn load_next_chunk(&mut self) -> io::Result<bool> {
-        let mut tag = [0u8; 1]; self.reader.read_exact(&mut tag)?;
-        if tag[0] == EOS_MARKER { self.done = true; return Ok(false); }
-        let mut hdr = [0u8; 12]; self.reader.read_exact(&mut hdr)?;
+        let mut tag = [0u8; 1];
+        self.reader.read_exact(&mut tag)?;
+        if tag[0] == EOS_MARKER {
+            self.done = true;
+            return Ok(false);
+        }
+        let mut hdr = [0u8; 12];
+        self.reader.read_exact(&mut hdr)?;
         let orig_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let comp_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         let crc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        let mut payload = vec![0u8; comp_len]; self.reader.read_exact(&mut payload)?;
-        self.cur_buf = decompress_chunk(tag[0], orig_len, crc, &payload, &mut self.model, &mut self.matcher)?;
+        let mut payload = vec![0u8; comp_len];
+        self.reader.read_exact(&mut payload)?;
+        self.cur_buf = decompress_chunk(
+            tag[0],
+            orig_len,
+            crc,
+            &payload,
+            &mut self.model,
+            &mut self.matcher,
+        )?;
         self.cur_pos = 0;
         Ok(true)
     }
@@ -1246,7 +1931,8 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             }
             let take = dst.len().min(self.cur_buf.len() - self.cur_pos);
             dst[..take].copy_from_slice(&self.cur_buf[self.cur_pos..self.cur_pos + take]);
-            self.cur_pos += take; dst = &mut dst[take..];
+            self.cur_pos += take;
+            dst = &mut dst[take..];
         }
         Ok(())
     }
@@ -1257,7 +1943,8 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             }
             let take = (rem as usize).min(self.cur_buf.len() - self.cur_pos);
             out.write_all(&self.cur_buf[self.cur_pos..self.cur_pos + take])?;
-            self.cur_pos += take; rem -= take as u64;
+            self.cur_pos += take;
+            rem -= take as u64;
         }
         Ok(())
     }
@@ -1267,12 +1954,18 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
             }
             let take = (rem as usize).min(self.cur_buf.len() - self.cur_pos);
-            self.cur_pos += take; rem -= take as u64;
+            self.cur_pos += take;
+            rem -= take as u64;
         }
         Ok(())
     }
     fn finish_eos(&mut self) -> io::Result<()> {
-        if !self.done && self.load_next_chunk()? { return Err(io::Error::new(io::ErrorKind::InvalidData, "Trailing chunk")); }
+        if !self.done && self.load_next_chunk()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Trailing chunk",
+            ));
+        }
         Ok(())
     }
 }
@@ -1280,32 +1973,60 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
 fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
     let (mode, ultra, expected_total) = read_archive_header(&mut reader)?;
-    let mut stream = ChunkStreamDecoder { reader: &mut reader, model: ContextModel::new(ultra), matcher: MatchModel::new(ultra), cur_buf: Vec::new(), cur_pos: 0, done: false };
+    let mut stream = ChunkStreamDecoder {
+        reader: &mut reader,
+        model: ContextModel::new(ultra),
+        matcher: MatchModel::new(ultra),
+        cur_buf: Vec::new(),
+        cur_pos: 0,
+        done: false,
+    };
     let mut files = 0usize;
     if mode == MODE_SINGLE_FILE {
-        if let Some(p) = output.parent() { if !p.as_os_str().is_empty() { fs::create_dir_all(p)?; } }
+        if let Some(p) = output.parent() {
+            if !p.as_os_str().is_empty() {
+                fs::create_dir_all(p)?;
+            }
+        }
         let mut out = BufWriter::with_capacity(IO_BUF_SIZE, File::create(output)?);
-        stream.copy_bytes_to(expected_total, &mut out)?; out.flush()?; stream.finish_eos()?; files = 1;
+        stream.copy_bytes_to(expected_total, &mut out)?;
+        out.flush()?;
+        stream.finish_eos()?;
+        files = 1;
     } else {
         fs::create_dir_all(output)?;
         let mut et = [0u8; 1];
         loop {
             stream.read_exact_bytes(&mut et)?;
             match et[0] {
-                ENTRY_END_OF_ARCHIVE => { stream.finish_eos()?; break; }
+                ENTRY_END_OF_ARCHIVE => {
+                    stream.finish_eos()?;
+                    break;
+                }
                 ENTRY_EMPTY_DIR => {
-                    let mut lb = [0u8; 2]; stream.read_exact_bytes(&mut lb)?;
-                    let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize]; stream.read_exact_bytes(&mut pb)?;
-                    fs::create_dir_all(output.join(sanitize_rel_path(&String::from_utf8_lossy(&pb))?))?;
+                    let mut lb = [0u8; 2];
+                    stream.read_exact_bytes(&mut lb)?;
+                    let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize];
+                    stream.read_exact_bytes(&mut pb)?;
+                    fs::create_dir_all(
+                        output.join(sanitize_rel_path(&String::from_utf8_lossy(&pb))?),
+                    )?;
                 }
                 ENTRY_FILE => {
-                    let mut lb = [0u8; 2]; stream.read_exact_bytes(&mut lb)?;
-                    let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize]; stream.read_exact_bytes(&mut pb)?;
+                    let mut lb = [0u8; 2];
+                    stream.read_exact_bytes(&mut lb)?;
+                    let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize];
+                    stream.read_exact_bytes(&mut pb)?;
                     let target = output.join(sanitize_rel_path(&String::from_utf8_lossy(&pb))?);
-                    if let Some(p) = target.parent() { fs::create_dir_all(p)?; }
-                    let mut sb = [0u8; 8]; stream.read_exact_bytes(&mut sb)?;
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let mut sb = [0u8; 8];
+                    stream.read_exact_bytes(&mut sb)?;
                     let mut out = BufWriter::with_capacity(IO_BUF_SIZE, File::create(target)?);
-                    stream.copy_bytes_to(u64::from_le_bytes(sb), &mut out)?; out.flush()?; files += 1;
+                    stream.copy_bytes_to(u64::from_le_bytes(sb), &mut out)?;
+                    out.flush()?;
+                    files += 1;
                 }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad entry")),
             }
@@ -1317,23 +2038,44 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
 fn list_archive(input: &Path) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
     let (mode, ultra, expected_total) = read_archive_header(&mut reader)?;
-    let mut stream = ChunkStreamDecoder { reader: &mut reader, model: ContextModel::new(ultra), matcher: MatchModel::new(ultra), cur_buf: Vec::new(), cur_pos: 0, done: false };
-    if mode == MODE_SINGLE_FILE { stream.skip_bytes(expected_total)?; stream.finish_eos()?; println!("  [FILE] {} bytes", expected_total); return Ok(()); }
+    let mut stream = ChunkStreamDecoder {
+        reader: &mut reader,
+        model: ContextModel::new(ultra),
+        matcher: MatchModel::new(ultra),
+        cur_buf: Vec::new(),
+        cur_pos: 0,
+        done: false,
+    };
+    if mode == MODE_SINGLE_FILE {
+        stream.skip_bytes(expected_total)?;
+        stream.finish_eos()?;
+        println!("  [FILE] {} bytes", expected_total);
+        return Ok(());
+    }
     let mut et = [0u8; 1];
     loop {
         stream.read_exact_bytes(&mut et)?;
         match et[0] {
-            ENTRY_END_OF_ARCHIVE => { stream.finish_eos()?; break; }
+            ENTRY_END_OF_ARCHIVE => {
+                stream.finish_eos()?;
+                break;
+            }
             ENTRY_EMPTY_DIR => {
-                let mut lb = [0u8; 2]; stream.read_exact_bytes(&mut lb)?;
-                let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize]; stream.read_exact_bytes(&mut pb)?;
+                let mut lb = [0u8; 2];
+                stream.read_exact_bytes(&mut lb)?;
+                let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize];
+                stream.read_exact_bytes(&mut pb)?;
                 println!("  [DIR]  {}/", String::from_utf8_lossy(&pb));
             }
             ENTRY_FILE => {
-                let mut lb = [0u8; 2]; stream.read_exact_bytes(&mut lb)?;
-                let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize]; stream.read_exact_bytes(&mut pb)?;
-                let mut sb = [0u8; 8]; stream.read_exact_bytes(&mut sb)?;
-                let sz = u64::from_le_bytes(sb); stream.skip_bytes(sz)?;
+                let mut lb = [0u8; 2];
+                stream.read_exact_bytes(&mut lb)?;
+                let mut pb = vec![0u8; u16::from_le_bytes(lb) as usize];
+                stream.read_exact_bytes(&mut pb)?;
+                let mut sb = [0u8; 8];
+                stream.read_exact_bytes(&mut sb)?;
+                let sz = u64::from_le_bytes(sb);
+                stream.skip_bytes(sz)?;
                 println!("  [FILE] {:>12} bytes  {}", sz, String::from_utf8_lossy(&pb));
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad entry")),
@@ -1343,24 +2085,61 @@ fn list_archive(input: &Path) -> io::Result<()> {
 }
 
 fn parse_threads(args: &[String]) -> usize {
-    args.windows(2).find(|w| w[0] == "--threads").and_then(|w| w[1].parse::<usize>().ok()).unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
+    args.windows(2)
+        .find(|w| w[0] == "--threads")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .max(1)
 }
 
 fn run() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: ifc <c|d|l|b> ...")); }
+    if args.len() < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Usage: ifc <c|d|l|b> ...",
+        ));
+    }
     match args[1].as_str() {
         "c" => {
             let threads = parse_threads(&args[4..]);
             let ultra = args[4..].iter().any(|a| a == "--ultra");
             let t0 = Instant::now();
-            let (orig, comp, mode, chunks) = compress_path(Path::new(&args[2]), Path::new(&args[3]), threads, ultra)?;
-            println!("Compressed {} -> {} ({} mode, {} chunks, {} threads): {} -> {} bytes ({:.2}%, {:.2} MB/s)", args[2], args[3], if mode == MODE_DIR_TREE { "dir" } else { "file" }, chunks, threads, orig, comp, (comp as f64) * 100.0 / (orig.max(1) as f64), (orig as f64) / 1e6 / t0.elapsed().as_secs_f64().max(1e-6));
+            let (orig, comp, mode, chunks) = compress_path(
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                threads,
+                ultra,
+            )?;
+            println!(
+                "Compressed {} -> {} ({} mode, {} chunks, {} threads): {} -> {} bytes ({:.2}%, {:.2} MB/s)",
+                args[2],
+                args[3],
+                if mode == MODE_DIR_TREE { "dir" } else { "file" },
+                chunks,
+                threads,
+                orig,
+                comp,
+                (comp as f64) * 100.0 / (orig.max(1) as f64),
+                (orig as f64) / 1e6 / t0.elapsed().as_secs_f64().max(1e-6)
+            );
         }
         "d" => {
             let t0 = Instant::now();
             let (bytes, mode, files) = decompress_path(Path::new(&args[2]), Path::new(&args[3]))?;
-            println!("Decompressed {} -> {} ({} mode, {} file(s), {} bytes verified, {:.2} MB/s)", args[2], args[3], if mode == MODE_DIR_TREE { "dir" } else { "file" }, files, bytes, (bytes as f64) / 1e6 / t0.elapsed().as_secs_f64().max(1e-6));
+            println!(
+                "Decompressed {} -> {} ({} mode, {} file(s), {} bytes verified, {:.2} MB/s)",
+                args[2],
+                args[3],
+                if mode == MODE_DIR_TREE { "dir" } else { "file" },
+                files,
+                bytes,
+                (bytes as f64) / 1e6 / t0.elapsed().as_secs_f64().max(1e-6)
+            );
         }
         "l" => list_archive(Path::new(&args[2]))?,
         "b" => {
@@ -1368,7 +2147,8 @@ fn run() -> io::Result<()> {
             let ultra = args[3..].iter().any(|a| a == "--ultra");
             let tmp = env::temp_dir().join(format!("ifc_bench_{}", std::process::id()));
             fs::create_dir_all(&tmp)?;
-            let arc = tmp.join("b.ifc"); let rst = tmp.join("r");
+            let arc = tmp.join("b.ifc");
+            let rst = tmp.join("r");
             let t0 = Instant::now();
             let (orig, comp, _, chunks) = compress_path(Path::new(&args[2]), &arc, threads, ultra)?;
             let cs = t0.elapsed().as_secs_f64().max(1e-6);
@@ -1376,11 +2156,23 @@ fn run() -> io::Result<()> {
             let _ = decompress_path(&arc, &rst)?;
             let ds = t1.elapsed().as_secs_f64().max(1e-6);
             let _ = fs::remove_dir_all(&tmp);
-            println!("IFC9 Benchmark PASSED: {} chunks, {} -> {} bytes, C:{:.2} MB/s, D:{:.2} MB/s", chunks, orig, comp, (orig as f64) / 1e6 / cs, (orig as f64) / 1e6 / ds);
+            println!(
+                "IFC9 Benchmark PASSED: {} chunks, {} -> {} bytes, C:{:.2} MB/s, D:{:.2} MB/s",
+                chunks,
+                orig,
+                comp,
+                (orig as f64) / 1e6 / cs,
+                (orig as f64) / 1e6 / ds
+            );
         }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown cmd")),
     }
     Ok(())
 }
 
-fn main() { if let Err(e) = run() { eprintln!("Error: {}", e); std::process::exit(1); } }
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
