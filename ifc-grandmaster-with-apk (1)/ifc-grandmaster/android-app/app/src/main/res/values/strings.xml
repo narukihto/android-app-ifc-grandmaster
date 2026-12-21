@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">IFC Grandmaster</string>
+    <string name="subtitle">محرك ضغط وأرشفة المجلدات فائق السرعة (ARM64)</string>
+    <string name="grant_permission">منح صلاحية الوصول للملفات</string>
+    <string name="permission_ok">صلاحية التخزين مفعّلة ✓</string>
+    <string name="input_hint">مسار الملف أو المجلد (مثال: /sdcard/DCIM/Camera)</string>
+    <string name="output_hint">مسار الخرج (مثال: /sdcard/Download/backup.ifc)</string>
+    <string name="pick_file">اختيار ملف</string>
+    <string name="pick_folder">اختيار مجلد</string>
+    <string name="btn_compress">ضغط (Compress)</string>
+    <string name="btn_decompress">فك الضغط (Decompress)</string>
+    <string name="btn_list">عرض المحتوى (List)</string>
+    <string name="btn_bench">اختبار السرعة (Bench)</string>
+    <string name="ready">جاهز للعمل.</string>
+</resources>
