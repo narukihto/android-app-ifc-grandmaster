@@ -1298,356 +1298,64 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 // ============================================================================
-// LAYER 4: EXACT BIT-IDENTICAL FENWICK ORDER-1/ORDER-2 MODEL + 64-BIT RANGE CODER
+// LAYER 4: EXACT BIT-IDENTICAL 32-BIT rANS FOR OMEGA_MAX (ZERO DRIFT)
 // ============================================================================
 
-const RANGE_BOT: u64 = 1u64 << 48;
-const RANGE_TOT_BITS: u32 = 12;
-const RANGE_TOT: u32 = 1u32 << RANGE_TOT_BITS; // 4096
-const RANGE_ALPHA: usize = 258;
+const OMEGA_ALPHA: usize = 258;
+const OMEGA_SUBBLOCK: usize = 16_384;
+const OMEGA_TABLES: usize = 6;
 
-const O2_SLOTS_STD: usize = 4_096;
-const O2_SLOTS_ULTRA: usize = 16_384;
-
-#[derive(Clone)]
-struct Fenwick258 {
-    tree: [u16; RANGE_ALPHA + 1],
-    freqs: [u16; RANGE_ALPHA],
-    total: u32,
-}
-
-impl Fenwick258 {
-    fn new(zero_bias: u16) -> Self {
-        let mut f = Self {
-            tree: [0u16; RANGE_ALPHA + 1],
-            freqs: [0u16; RANGE_ALPHA],
-            total: 0,
-        };
-        for s in 0..RANGE_ALPHA {
-            let v = if s == 0 { zero_bias } else { 1 };
-            f.freqs[s] = v;
-            f.total += v as u32;
-        }
-        f.rebuild_tree();
-        f
-    }
-
-    fn rebuild_tree(&mut self) {
-        self.tree.fill(0);
-        for i in 0..RANGE_ALPHA {
-            let v = self.freqs[i];
-            let mut idx = i + 1;
-            while idx <= RANGE_ALPHA {
-                self.tree[idx] = self.tree[idx].saturating_add(v);
-                idx += idx & idx.wrapping_neg();
-            }
-        }
-    }
-
-    #[inline]
-    fn prefix_sum(&self, count: usize) -> u32 {
-        let mut sum = 0u32;
-        let mut idx = count;
-        while idx > 0 {
-            sum += self.tree[idx] as u32;
-            idx -= idx & idx.wrapping_neg();
-        }
-        sum
-    }
-
-    #[inline]
-    fn add_delta(&mut self, sym: usize, delta: i32) {
-        let cur = self.freqs[sym] as i32;
-        let next = (cur + delta).clamp(1, 1024) as u16;
-        let diff = next as i32 - cur;
-        if diff == 0 {
-            return;
-        }
-        self.freqs[sym] = next;
-        self.total = (self.total as i64 + diff as i64).max(RANGE_ALPHA as i64) as u32;
-        let mut idx = sym + 1;
-        while idx <= RANGE_ALPHA {
-            let v = self.tree[idx] as i32 + diff;
-            self.tree[idx] = v.clamp(0, u16::MAX as i32) as u16;
-            idx += idx & idx.wrapping_neg();
-        }
-        if self.total > (1u32 << 20) {
-            for v in &mut self.freqs {
-                *v = ((*v) >> 1).max(1);
-            }
-            self.total = self.freqs.iter().map(|&x| x as u32).sum();
-            self.rebuild_tree();
-        }
-    }
-}
-
-#[derive(Clone)]
-struct O2Slot {
-    tag: u16,
-    used: bool,
-    bit: Fenwick258,
-}
-
-/// Exact-partition Order-1 + Order-2 adaptive model:
-/// Every symbol `s` in `0..RANGE_ALPHA` gets a contiguous, non-overlapping
-/// `[low, low + freq)` interval partitioning `0..RANGE_TOT` identically on both
-/// encoder and decoder.
-struct AdaptiveOrder12Model {
-    o1: Vec<Fenwick258>,
-    o2: Vec<O2Slot>,
-    o2_mask: usize,
-}
-
-impl AdaptiveOrder12Model {
-    fn new(ultra: bool) -> Self {
-        let slots = if ultra { O2_SLOTS_ULTRA } else { O2_SLOTS_STD };
-        let o1 = (0..256).map(|_| Fenwick258::new(16)).collect();
-        let o2 = vec![
-            O2Slot {
-                tag: 0,
-                used: false,
-                bit: Fenwick258::new(8),
-            };
-            slots
-        ];
-        Self {
-            o1,
-            o2,
-            o2_mask: slots - 1,
-        }
-    }
-
-    #[inline]
-    fn o2_index(&self, prev1: u8, prev2: u8) -> (usize, u16) {
-        let key = ((prev2 as u16) << 8) | (prev1 as u16);
-        let slot = ((key as usize).wrapping_mul(0x9E37)) & self.o2_mask;
-        (slot, key)
-    }
-
-    /// Computes exact partitioned CDF `[low; RANGE_ALPHA + 1]` with `cdf[0] = 0` and
-    /// `cdf[RANGE_ALPHA] = RANGE_TOT`, guaranteeing exact 1-to-1 inverse decode.
-    fn build_partition_cdf(&self, prev1: u8, prev2: u8) -> [u32; RANGE_ALPHA + 1] {
-        let t1 = &self.o1[prev1 as usize];
-        let tot1 = t1.total.max(1) as u64;
-        let (slot, key) = self.o2_index(prev1, prev2);
-        let s2 = &self.o2[slot];
-        let use_o2 = s2.used && s2.tag == key;
-        let tot2 = if use_o2 { s2.bit.total.max(1) as u64 } else { 1 };
-
-        let mut weights = [1u32; RANGE_ALPHA];
-        let mut sum_w = 0u64;
-        for s in 0..RANGE_ALPHA {
-            let f1 = t1.freqs[s] as u64;
-            let w = if use_o2 {
-                let f2 = s2.bit.freqs[s] as u64;
-                let p1 = (f1 * 1024) / tot1;
-                let p2 = (f2 * 1024) / tot2;
-                ((p1 * 3 + p2 * 5) >> 3).max(1) as u32
-            } else {
-                (((f1 * 1024) / tot1).max(1)) as u32
-            };
-            weights[s] = w;
-            sum_w += w as u64;
-        }
-
-        let mut cdf = [0u32; RANGE_ALPHA + 1];
-        let mut acc = 0u64;
-        for s in 0..RANGE_ALPHA {
-            cdf[s] = acc as u32;
-            let next = ((acc + weights[s] as u64) * RANGE_TOT as u64) / sum_w.max(1);
-            // Guarantee strictly non-decreasing and non-zero width for every symbol.
-            let min_next = (cdf[s] as u64) + 1;
-            let max_next = (RANGE_TOT as u64) - ((RANGE_ALPHA - 1 - s) as u64);
-            acc = next.clamp(min_next, max_next);
-        }
-        cdf[RANGE_ALPHA] = RANGE_TOT;
-        cdf
-    }
-
-    #[inline]
-    fn sym_range(&self, prev1: u8, prev2: u8, sym: usize) -> (u32, u32) {
-        let cdf = self.build_partition_cdf(prev1, prev2);
-        let low = cdf[sym];
-        let freq = cdf[sym + 1] - low;
-        (low, freq)
-    }
-
-    #[inline]
-    fn decode_sym(&self, prev1: u8, prev2: u8, target: u32) -> (usize, u32, u32) {
-        let cdf = self.build_partition_cdf(prev1, prev2);
-        let mut lo = 0usize;
-        let mut hi = RANGE_ALPHA;
-        while lo + 1 < hi {
-            let mid = (lo + hi) >> 1;
-            if cdf[mid] <= target {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let low = cdf[lo];
-        let freq = cdf[lo + 1] - low;
-        (lo, low, freq)
-    }
-
-    #[inline]
-    fn update(&mut self, prev1: u8, prev2: u8, sym: usize) {
-        self.o1[prev1 as usize].add_delta(sym, 8);
-        let (slot, key) = self.o2_index(prev1, prev2);
-        let s2 = &mut self.o2[slot];
-        if !s2.used || s2.tag != key {
-            s2.tag = key;
-            s2.used = true;
-            s2.bit = Fenwick258::new(8);
-        }
-        s2.bit.add_delta(sym, 12);
-    }
-}
-
-struct RangeEncoder64 {
-    low: u64,
-    range: u64,
-    out: Vec<u8>,
-}
-
-impl RangeEncoder64 {
-    fn new(cap: usize) -> Self {
-        Self {
-            low: 0,
-            range: u64::MAX,
-            out: Vec::with_capacity(cap),
-        }
-    }
-
-    #[inline]
-    fn encode(&mut self, sym_low: u32, sym_freq: u32) {
-        self.range >>= RANGE_TOT_BITS;
-        self.low = self.low.wrapping_add(self.range * (sym_low as u64));
-        self.range *= sym_freq as u64;
-        while (self.low ^ (self.low.wrapping_add(self.range))) < RANGE_BOT || self.range < RANGE_BOT {
-            if self.range < RANGE_BOT {
-                self.range = (self.low.wrapping_neg()) & (RANGE_BOT - 1);
-            }
-            self.out.push((self.low >> 56) as u8);
-            self.low <<= 8;
-            self.range <<= 8;
-            if self.range == 0 {
-                self.range = 1;
-            }
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        for shift in (0..8).rev() {
-            self.out.push(((self.low >> (shift * 8)) & 0xFF) as u8);
-        }
-        self.out
-    }
-}
-
-struct RangeDecoder64<'a> {
-    low: u64,
-    range: u64,
-    code: u64,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> RangeDecoder64<'a> {
-    fn new(bytes: &'a [u8]) -> io::Result<Self> {
-        if bytes.len() < 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short range stream"));
-        }
-        let mut code = 0u64;
-        for i in 0..8 {
-            code = (code << 8) | (bytes[i] as u64);
-        }
-        Ok(Self {
-            low: 0,
-            range: u64::MAX,
-            code,
-            bytes,
-            pos: 8,
-        })
-    }
-
-    #[inline]
-    fn decode_with_model(&mut self, model: &AdaptiveOrder12Model, prev1: u8, prev2: u8) -> usize {
-        self.range >>= RANGE_TOT_BITS;
-        let denom = self.range.max(1);
-        let offset = self.code.wrapping_sub(self.low);
-        let target = ((offset / denom) as u32).min(RANGE_TOT - 1);
-        let (sym, sym_low, sym_freq) = model.decode_sym(prev1, prev2, target);
-        self.low = self.low.wrapping_add(self.range * (sym_low as u64));
-        self.range *= sym_freq as u64;
-        while (self.low ^ (self.low.wrapping_add(self.range))) < RANGE_BOT || self.range < RANGE_BOT {
-            if self.range < RANGE_BOT {
-                self.range = (self.low.wrapping_neg()) & (RANGE_BOT - 1);
-            }
-            self.low <<= 8;
-            self.range <<= 8;
-            if self.range == 0 {
-                self.range = 1;
-            }
-            let next_b = if self.pos < self.bytes.len() {
-                let v = self.bytes[self.pos];
-                self.pos += 1;
-                v
-            } else {
-                0
-            };
-            self.code = (self.code << 8) | (next_b as u64);
-        }
-        sym
-    }
-}
-
-fn omega_rans_encode(symbols: &[u16], ultra: bool) -> Vec<u8> {
+fn omega_rans_encode(symbols: &[u16], _ultra: bool) -> Vec<u8> {
     if symbols.is_empty() {
         return Vec::new();
     }
-    let mut model = AdaptiveOrder12Model::new(ultra);
-    let mut enc = RangeEncoder64::new(symbols.len() + 64);
-    let (mut prev1, mut prev2) = (0u8, 0u8);
-    for &s in symbols {
-        let sym = (s as usize).min(RANGE_ALPHA - 1);
-        let (low, freq) = model.sym_range(prev1, prev2, sym);
-        enc.encode(low, freq);
-        model.update(prev1, prev2, sym);
-        prev2 = prev1;
-        prev1 = (sym & 0xFF) as u8;
+    let num_subblocks = (symbols.len() + OMEGA_SUBBLOCK - 1) / OMEGA_SUBBLOCK;
+    let num_tables = OMEGA_TABLES.min(num_subblocks.max(1));
+    let mut table_counts = vec![vec![0u64; OMEGA_ALPHA]; num_tables];
+    let mut selectors = vec![0u8; num_subblocks];
+    for (sb, sel) in selectors.iter_mut().enumerate() {
+        let t = (sb * num_tables) / num_subblocks;
+        *sel = t as u8;
+        let (s, e) = (
+            sb * OMEGA_SUBBLOCK,
+            ((sb + 1) * OMEGA_SUBBLOCK).min(symbols.len()),
+        );
+        for &sym in &symbols[s..e] {
+            table_counts[t][(sym as usize).min(OMEGA_ALPHA - 1)] += 1;
+        }
     }
-    drop(model);
+    let table_freqs: Vec<Vec<u32>> = table_counts
+        .iter()
+        .map(|c| normalize_freqs_u16(c, OMEGA_ALPHA))
+        .collect();
+    let table_cdfs: Vec<Vec<u32>> = table_freqs.iter().map(|f| build_cdf_vec(f)).collect();
+
+    let mut enc = RansEncoder::new(symbols.len() + 2048);
+    for idx in (0..symbols.len()).rev() {
+        let t = selectors[idx / OMEGA_SUBBLOCK] as usize;
+        let s = (symbols[idx] as usize).min(OMEGA_ALPHA - 1);
+        enc.encode(table_cdfs[t][s], table_freqs[t][s]);
+    }
     let stream = enc.finish();
-    let mut out = Vec::with_capacity(4 + stream.len());
+
+    let mut out = Vec::with_capacity(
+        9 + selectors.len() + num_tables * OMEGA_ALPHA * 2 + stream.len(),
+    );
+    out.push(num_tables as u8);
     out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(selectors.len() as u32).to_le_bytes());
+    out.extend_from_slice(&selectors);
+    for freqs in &table_freqs {
+        for &f in freqs {
+            out.extend_from_slice(&((f - 1).min(u16::MAX as u32) as u16).to_le_bytes());
+        }
+    }
     out.extend_from_slice(&stream);
     out
 }
 
-fn omega_rans_decode(payload: &[u8], ultra: bool) -> io::Result<Vec<u16>> {
-    if payload.is_empty() {
-        return Ok(Vec::new());
-    }
-    if payload.len() < 12 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Short OMEGA range hdr",
-        ));
-    }
-    let sym_count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let mut dec = RangeDecoder64::new(&payload[4..])?;
-    let mut model = AdaptiveOrder12Model::new(ultra);
-    let mut out = Vec::with_capacity(sym_count);
-    let (mut prev1, mut prev2) = (0u8, 0u8);
-    for _ in 0..sym_count {
-        let sym = dec.decode_with_model(&model, prev1, prev2);
-        out.push(sym as u16);
-        model.update(prev1, prev2, sym);
-        prev2 = prev1;
-        prev1 = (sym & 0xFF) as u8;
-    }
-    Ok(out)
+fn omega_rans_decode(payload: &[u8], _ultra: bool) -> io::Result<Vec<u16>> {
+    multi_table_rans_decode_with_max(payload, OMEGA_TABLES)
 }
 
 fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize, ultra: bool) -> Vec<u8> {
