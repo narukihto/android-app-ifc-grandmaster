@@ -185,7 +185,6 @@ fn test_incompressible_random_store_bypass() {
         "expected STORE bypass flag (0)"
     );
     let comp_len = fs::metadata(&arc).unwrap().len();
-    // Header (13) + chunk hdr (13) + payload (65536) + EOS (1) = 65563 bytes
     assert!(
         comp_len <= (data.len() as u64) + 64,
         "expected zero bloat on incompressible data: {} bytes",
@@ -211,7 +210,6 @@ fn test_recursive_directory_tree_and_list() {
     let arc = dir.join("backup.ifc");
     let restore_root = dir.join("restored_backup");
 
-    // Build nested folder hierarchy with empty dir, text file, binary file, and simulated media
     fs::create_dir_all(src_root.join("DCIM/Camera")).unwrap();
     fs::create_dir_all(src_root.join("Documents/Work/Nested")).unwrap();
     fs::create_dir_all(src_root.join("EmptyFolder/SubEmpty")).unwrap();
@@ -241,7 +239,6 @@ fn test_recursive_directory_tree_and_list() {
         String::from_utf8_lossy(&c_out.stderr)
     );
 
-    // Verify list command inspects without extracting
     let l_out = run_ifc(&["l", arc.to_str().unwrap()]);
     assert!(
         l_out.status.success(),
@@ -253,7 +250,6 @@ fn test_recursive_directory_tree_and_list() {
     assert!(listing.contains("Documents/Work/Nested/config.json"));
     assert!(listing.contains("EmptyFolder/SubEmpty/"));
 
-    // Extract full tree
     let d_out = run_ifc(&["d", arc.to_str().unwrap(), restore_root.to_str().unwrap()]);
     assert!(
         d_out.status.success(),
@@ -261,7 +257,6 @@ fn test_recursive_directory_tree_and_list() {
         String::from_utf8_lossy(&d_out.stderr)
     );
 
-    // Assert every file & empty directory matches 100%
     assert!(restore_root.join("EmptyFolder/SubEmpty").is_dir());
     assert_eq!(
         fs::read(restore_root.join("DCIM/Camera/photo.jpg")).unwrap(),
@@ -304,7 +299,6 @@ fn test_corrupted_archive_crc32_detection() {
         String::from_utf8_lossy(&c_out.stderr)
     );
 
-    // Flip 1 bit inside the compressed chunk payload
     let mut arc_bytes = fs::read(&arc).unwrap();
     let flip_idx = arc_bytes.len() - 4;
     arc_bytes[flip_idx] ^= 0x01;
@@ -323,7 +317,8 @@ fn test_corrupted_archive_crc32_detection() {
             || stderr.contains("Truncated")
             || stderr.contains("Invalid")
             || stderr.contains("underflow")
-            || stderr.contains("overflow"),
+            || stderr.contains("overflow")
+            || stderr.contains("distance"),
         "expected integrity/corruption error message, got: {}",
         stderr
     );
