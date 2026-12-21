@@ -1,7 +1,6 @@
-
 mod deflate_codec;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -24,6 +23,7 @@ const FLAG_DELTA: u8 = 2;
 const FLAG_ZLIB_UNWRAP: u8 = 3;
 const FLAG_RAW_CM: u8 = 4;
 const FLAG_DICT_CM: u8 = 5;
+const FLAG_HYBRID_FAST: u8 = 6;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -33,29 +33,48 @@ const ENTRY_EMPTY_DIR: u8 = 1;
 const ENTRY_END_OF_ARCHIVE: u8 = 2;
 
 // Chunking & Pre-Processor Constants
-const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks for mobile ARM64 L3/RAM balance
-const IO_BUF_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MB chunks for long-range cross-article repetition
+const IO_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
-// Context Mixing Constants (Strictly Bounded Memory)
-const NUM_ORDERS: usize = 12; // 8 byte orders + sparse1 + sparse2 + word hash + run context
-const STD_ORDER_SLOTS: usize = 16_384; // Standard mobile: 1.5 MB/worker
-const ULTRA_ORDER_SLOTS: usize = 262_144; // Ultra mode: 24 MB/worker (16x fewer collisions)
+// O(1) Word Dictionary Constants (up to 4,095 tokens)
+const WORD_TIER1_MAX: usize = 127; // [0x1B, 1..=127]
+const WORD_MAX_TOKENS: usize = 4095; // Tier1 (127) + Tier2 (16 * 255 = 4080, capped at 4095)
+const WORD_MIN_LEN: usize = 4;
+const WORD_MAX_LEN: usize = 24;
+
+// LZ77 Match Finder Constants (Hybrid Fast Stage 2)
+const LZ_HASH_BITS: usize = 22; // 4M entries (16 MB) or scaled per mode
+const LZ_MIN_MATCH: usize = 4;
+const LZ_MAX_MATCH: usize = 273;
+const LZ_MAX_DIST: usize = CHUNK_SIZE; // 16 MB match window
+const LZ_CHAIN_LIMIT_STD: usize = 24;
+const LZ_CHAIN_LIMIT_ULTRA: usize = 64;
+
+// Byte-Level 32-bit rANS Constants
+const RANS_L: u32 = 1u32 << 23;
+const RANS_SCALE_BITS: u32 = 12; // 4096 total frequency scale
+const RANS_SCALE: u32 = 1u32 << RANS_SCALE_BITS;
+
+// Context Mixing Constants (Legacy IFC9 Decoder Compatibility)
+const NUM_ORDERS: usize = 12;
+const STD_ORDER_SLOTS: usize = 16_384;
+const ULTRA_ORDER_SLOTS: usize = 262_144;
 const PROB_SCALE: u128 = 4096;
 const PROB_BITS: u32 = 12;
 
-// Match Model Constants (Runtime sized for Standard vs Ultra)
-const STD_MATCH_WIN: usize = 262_144; // 256 KB ring buffer
-const ULTRA_MATCH_WIN: usize = 4 * 1024 * 1024; // 4 MB ring buffer (16x longer range)
+// Legacy Match Model Constants
+const STD_MATCH_WIN: usize = 262_144;
+const ULTRA_MATCH_WIN: usize = 4 * 1024 * 1024;
 const MAX_MATCH_LEN: usize = 128;
 const STD_CHAIN_STEPS: usize = 16;
 const ULTRA_CHAIN_STEPS: usize = 32;
 const ULTRA_MODE_BIT: u8 = 0x80;
 
-// 64-Bit Arithmetic Coder Constants
+// 64-Bit Arithmetic Coder Constants (Legacy IFC9 Decoder)
 const HALF: u64 = 1u64 << 63;
 const QUARTER: u64 = 1u64 << 62;
 const THREE_QUARTERS: u64 = HALF | QUARTER;
@@ -195,7 +214,6 @@ fn text_fold_encode(input: &[u8]) -> Vec<u8> {
             continue;
         }
         let mut matched = false;
-        // Quick skip check: only test token table on plausible starter bytes
         if matches!(
             b,
             b'f' | b'h'
@@ -286,23 +304,286 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+// ============================================================================
+// STAGE 1: O(1) HASH-TABLE WORD REPLACING TRANSFORM (HYBRID FAST)
+// ============================================================================
+
+#[inline]
+fn is_word_start(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/'
+}
+
+#[inline]
+fn is_word_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || b == b'_'
+        || b == b'>'
+        || b == b'='
+        || b == b':'
+        || b == b'-'
+        || b == b'/'
+}
+
+fn fast_word_encode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 4096 {
+        return None;
+    }
+
+    let sample_len = input.len().min(1024 * 1024);
+    let sample = &input[..sample_len];
+    let mut freq: HashMap<&[u8], u32> = HashMap::with_capacity(65_536);
+
+    let mut i = 0usize;
+    while i + WORD_MIN_LEN <= sample.len() {
+        if is_word_start(sample[i]) {
+            let start = i;
+            i += 1;
+            let limit = (start + WORD_MAX_LEN).min(sample.len());
+            while i < limit && is_word_cont(sample[i]) {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= WORD_MIN_LEN {
+                let tok = &sample[start..i];
+                if freq.len() < 131_072 || freq.contains_key(tok) {
+                    *freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut scored: Vec<(isize, &[u8])> = freq
+        .into_iter()
+        .filter_map(|(tok, cnt)| {
+            let esc_cost = if tok.len() >= 6 { 2 } else { 3 };
+            let gain = (cnt as isize) * ((tok.len() as isize) - (esc_cost as isize))
+                - ((tok.len() as isize) + 1);
+            if cnt >= 3 && gain > 8 {
+                Some((gain, tok))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
+    scored.truncate(WORD_MAX_TOKENS);
+
+    if scored.len() < 8 {
+        return None;
+    }
+
+    let mut lookup: HashMap<&[u8], u16> = HashMap::with_capacity(scored.len() * 2);
+    for (idx, (_, tok)) in scored.iter().enumerate() {
+        lookup.insert(tok, idx as u16);
+    }
+
+    let mut body = Vec::with_capacity(input.len());
+    let mut pos = 0usize;
+    let n = input.len();
+    let mut savings_est: isize = 0;
+
+    while pos < n {
+        let b = input[pos];
+        if b == ESCAPE_BYTE {
+            body.push(ESCAPE_BYTE);
+            body.push(0);
+            pos += 1;
+            continue;
+        }
+
+        if is_word_start(b) && pos + WORD_MIN_LEN <= n {
+            let mut end = pos + 1;
+            let limit = (pos + WORD_MAX_LEN).min(n);
+            while end < limit && is_word_cont(input[end]) {
+                end += 1;
+            }
+            let mut matched_id: Option<(u16, usize)> = None;
+            let mut cur_end = end;
+            while cur_end >= pos + WORD_MIN_LEN {
+                let candidate = &input[pos..cur_end];
+                if let Some(&id) = lookup.get(candidate) {
+                    matched_id = Some((id, cur_end - pos));
+                    break;
+                }
+                cur_end -= 1;
+            }
+
+            if let Some((id, mlen)) = matched_id {
+                let id_u = id as usize;
+                body.push(ESCAPE_BYTE);
+                if id_u < WORD_TIER1_MAX {
+                    body.push((id_u + 1) as u8);
+                    savings_est += (mlen as isize) - 2;
+                } else {
+                    let t2 = id_u - WORD_TIER1_MAX;
+                    let hi = (t2 / 255).min(15);
+                    let lo = (t2 % 255) + 1;
+                    body.push((128 + hi) as u8);
+                    body.push(lo as u8);
+                    savings_est += (mlen as isize) - 3;
+                }
+                pos += mlen;
+                continue;
+            }
+        }
+
+        body.push(b);
+        pos += 1;
+    }
+
+    if savings_est <= 1024 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(6 + scored.len() * 10 + body.len());
+    out.extend_from_slice(&(scored.len() as u16).to_le_bytes());
+    for (_, tok) in &scored {
+        out.push(tok.len() as u8);
+        out.extend_from_slice(tok);
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+
+    if out.len() < input.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if data.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty WORD_FAST payload",
+        ));
+    }
+    let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    let mut off = 2usize;
+    let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off >= data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WORD_FAST header",
+            ));
+        }
+        let len = data[off] as usize;
+        off += 1;
+        if off + len > data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WORD_FAST token",
+            ));
+        }
+        dict.push(&data[off..off + len]);
+        off += len;
+    }
+    if off + 4 > data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WORD_FAST body length",
+        ));
+    }
+    let body_len =
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+    off += 4;
+    if off + body_len > data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WORD_FAST body",
+        ));
+    }
+    let body = &data[off..off + body_len];
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == ESCAPE_BYTE {
+            i += 1;
+            if i >= body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated WORD_FAST escape",
+                ));
+            }
+            let code = body[i];
+            if code == 0 {
+                out.push(ESCAPE_BYTE);
+                i += 1;
+            } else if code < 128 {
+                let idx = (code - 1) as usize;
+                if idx >= dict.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid WORD_FAST tier-1 token index",
+                    ));
+                }
+                out.extend_from_slice(dict[idx]);
+                i += 1;
+            } else {
+                let hi = (code - 128) as usize;
+                i += 1;
+                if i >= body.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Truncated WORD_FAST tier-2 escape",
+                    ));
+                }
+                let lo = body[i] as usize;
+                if lo == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid WORD_FAST tier-2 low byte",
+                    ));
+                }
+                let idx = WORD_TIER1_MAX + hi * 255 + (lo - 1);
+                if idx >= dict.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid WORD_FAST tier-2 token index",
+                    ));
+                }
+                out.extend_from_slice(dict[idx]);
+                i += 1;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "WORD_FAST length mismatch: expected {}, got {}",
+                expected_len,
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
 
 // ============================================================================
-// DYNAMIC WORD/PHRASE DICTIONARY PRE-PROCESSOR (Top-128 Adaptive Tokens)
+// DYNAMIC WORD/PHRASE DICTIONARY PRE-PROCESSOR (Legacy IFC9 FLAG_DICT_CM)
 // ============================================================================
 
-const DYN_DICT_TIER1: usize = 127; // codes [0x1B, 1..=127]
-const DYN_DICT_TIER2: usize = 2048; // codes [0x1B, 128..=135, 0..=255]
+const DYN_DICT_TIER1: usize = 127;
+const DYN_DICT_TIER2: usize = 2048;
 const DYN_DICT_MAX_TOKENS: usize = DYN_DICT_TIER1 + DYN_DICT_TIER2;
 
 fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
-    use std::collections::HashMap;
     let mut freq: HashMap<&[u8], u32> = HashMap::new();
     let sample_len = input.len().min(512 * 1024);
     let sample = &input[..sample_len];
     let mut i = 0usize;
 
-    // Extract alphanumeric words and short markup runs (4..=16 bytes)
     while i + 4 <= sample.len() {
         let b = sample[i];
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'<' || b == b'/' {
@@ -310,7 +591,13 @@ fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
             i += 1;
             while i < sample.len() && i - start < 24 {
                 let c = sample[i];
-                if c.is_ascii_alphanumeric() || c == b'_' || c == b'>' || c == b'=' || c == b':' || c == b'-' {
+                if c.is_ascii_alphanumeric()
+                    || c == b'_'
+                    || c == b'>'
+                    || c == b'='
+                    || c == b':'
+                    || c == b'-'
+                {
                     i += 1;
                 } else {
                     break;
@@ -328,7 +615,6 @@ fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
         }
     }
 
-    // Rank by net byte savings: count * (len - 2) - (len + 1)
     let mut scored: Vec<(isize, &[u8])> = freq
         .into_iter()
         .filter_map(|(tok, cnt)| {
@@ -343,107 +629,52 @@ fn build_dynamic_dict(input: &[u8]) -> Vec<Vec<u8>> {
 
     scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
     scored.truncate(DYN_DICT_MAX_TOKENS);
-    // Match longest tokens first during encoding
     scored.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
     scored.into_iter().map(|(_, t)| t.to_vec()).collect()
 }
 
-fn dyn_dict_encode(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 2048 {
-        return None;
-    }
-    let dict = build_dynamic_dict(input);
-    if dict.len() < 4 {
-        return None;
-    }
-
-    // First-byte fast lookup table
-    let mut by_first: Vec<Vec<usize>> = vec![Vec::new(); 256];
-    for (idx, tok) in dict.iter().enumerate() {
-        by_first[tok[0] as usize].push(idx);
-    }
-
-    let mut body = Vec::with_capacity(input.len());
-    let mut i = 0usize;
-    let n = input.len();
-    while i < n {
-        let b = input[i];
-        if b == ESCAPE_BYTE {
-            body.push(ESCAPE_BYTE);
-            body.push(0);
-            i += 1;
-            continue;
-        }
-        let mut matched = false;
-        let candidates = &by_first[b as usize];
-        if !candidates.is_empty() {
-            let rem = &input[i..];
-            for &idx in candidates {
-                let tok = &dict[idx];
-                if rem.len() >= tok.len() && rem.starts_with(tok) {
-                    body.push(ESCAPE_BYTE);
-                    if idx < DYN_DICT_TIER1 {
-                        body.push((idx + 1) as u8);
-                    } else {
-                        let t2 = idx - DYN_DICT_TIER1;
-                        body.push((128 + (t2 >> 8)) as u8);
-                        body.push((t2 & 0xFF) as u8);
-                    }
-                    i += tok.len();
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched {
-            body.push(b);
-            i += 1;
-        }
-    }
-
-    // Serialize header: [count: u16 LE] [len: u8, bytes...]... [body_len: u32 LE] [body...]
-    let mut out = Vec::with_capacity(2 + dict.len() * 10 + 4 + body.len());
-    out.extend_from_slice(&(dict.len() as u16).to_le_bytes());
-    for tok in &dict {
-        out.push(tok.len() as u8);
-        out.extend_from_slice(tok);
-    }
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-
-    if out.len() + 32 < input.len() {
-        Some(out)
-    } else {
-        None
-    }
-}
-
 fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty DICT_CM payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty DICT_CM payload",
+        ));
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
     let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
     for _ in 0..count {
         if off >= data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated DICT_CM header",
+            ));
         }
         let len = data[off] as usize;
         off += 1;
         if off + len > data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM token"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated DICT_CM token",
+            ));
         }
         dict.push(&data[off..off + len]);
         off += len;
     }
     if off + 4 > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM body length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated DICT_CM body length",
+        ));
     }
-    let body_len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+    let body_len =
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
     off += 4;
     if off + body_len > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM body"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated DICT_CM body",
+        ));
     }
     let body = &data[off..off + body_len];
 
@@ -454,7 +685,10 @@ fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
         if b == ESCAPE_BYTE {
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM escape"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated DICT_CM escape",
+                ));
             }
             let code = body[i];
             if code == 0 {
@@ -463,7 +697,10 @@ fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             } else if code < 128 {
                 let idx = (code - 1) as usize;
                 if idx >= dict.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid DICT_CM tier-1 token index"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid DICT_CM tier-1 token index",
+                    ));
                 }
                 out.extend_from_slice(dict[idx]);
                 i += 1;
@@ -471,12 +708,18 @@ fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
                 let hi = (code - 128) as usize;
                 i += 1;
                 if i >= body.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated DICT_CM tier-2 escape"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Truncated DICT_CM tier-2 escape",
+                    ));
                 }
                 let lo = body[i] as usize;
                 let idx = DYN_DICT_TIER1 + (hi << 8) + lo;
                 if idx >= dict.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid DICT_CM tier-2 token index"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid DICT_CM tier-2 token index",
+                    ));
                 }
                 out.extend_from_slice(dict[idx]);
                 i += 1;
@@ -490,7 +733,11 @@ fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if out.len() != expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("DICT_CM length mismatch: expected {}, got {}", expected_len, out.len()),
+            format!(
+                "DICT_CM length mismatch: expected {}, got {}",
+                expected_len,
+                out.len()
+            ),
         ));
     }
     Ok(out)
@@ -521,24 +768,525 @@ fn delta_decode(input: &[u8]) -> Vec<u8> {
 }
 
 // ============================================================================
-// PAQ-STYLE LOGISTIC CONTEXT MIXING + SSE/APM (12 Models x 16,384 Slots = 1.5 MB)
+// STAGE 2A: 4-BYTE HASH-CHAIN LZ77 MATCH FINDER (16 MB WINDOW)
+// ============================================================================
+
+struct LzTokenStream {
+    literals: Vec<u8>,
+    token_types: Vec<u8>,
+    match_lens: Vec<u16>,
+    match_dists: Vec<u32>,
+    literal_count: u32,
+    match_count: u32,
+}
+
+impl LzTokenStream {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            literals: Vec::with_capacity(cap / 2),
+            token_types: Vec::with_capacity(cap / 2),
+            match_lens: Vec::with_capacity(cap / 8),
+            match_dists: Vec::with_capacity(cap / 8),
+            literal_count: 0,
+            match_count: 0,
+        }
+    }
+}
+
+struct FastLzMatcher {
+    head: Vec<i32>,
+    prev: Vec<i32>,
+    hash_mask: usize,
+    chain_limit: usize,
+}
+
+impl FastLzMatcher {
+    fn new(ultra: bool) -> Self {
+        let hash_bits = if ultra { LZ_HASH_BITS } else { 20 };
+        let hash_size = 1usize << hash_bits;
+        let chain_limit = if ultra {
+            LZ_CHAIN_LIMIT_ULTRA
+        } else {
+            LZ_CHAIN_LIMIT_STD
+        };
+        Self {
+            head: vec![-1; hash_size],
+            prev: vec![-1; CHUNK_SIZE],
+            hash_mask: hash_size - 1,
+            chain_limit,
+        }
+    }
+
+    fn reset(&mut self, buf_len: usize) {
+        self.head.fill(-1);
+        let n = buf_len.min(self.prev.len());
+        self.prev[..n].fill(-1);
+    }
+
+    #[inline]
+    fn hash4(&self, data: &[u8], pos: usize) -> usize {
+        let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        ((v.wrapping_mul(0x9E37_79B1)) >> (32 - LZ_HASH_BITS.min(24))) & self.hash_mask
+    }
+
+    fn compress_lz77(&mut self, data: &[u8]) -> LzTokenStream {
+        let n = data.len();
+        self.reset(n);
+        let mut out = LzTokenStream::with_capacity(n);
+
+        let mut pos = 0usize;
+        while pos + LZ_MIN_MATCH <= n {
+            let h = self.hash4(data, pos);
+            let mut cand = self.head[h];
+            let mut best_len = 0usize;
+            let mut best_dist = 0usize;
+            let mut steps = 0usize;
+
+            while cand >= 0 && steps < self.chain_limit {
+                let cp = cand as usize;
+                let dist = pos - cp;
+                if dist == 0 || dist > LZ_MAX_DIST {
+                    break;
+                }
+                if pos + best_len < n && data[cp + best_len] == data[pos + best_len] {
+                    let max_len = (n - pos).min(LZ_MAX_MATCH);
+                    let mut len = 0usize;
+                    while len < max_len && data[cp + len] == data[pos + len] {
+                        len += 1;
+                    }
+                    if len >= LZ_MIN_MATCH && len > best_len {
+                        best_len = len;
+                        best_dist = dist;
+                        if len == LZ_MAX_MATCH {
+                            break;
+                        }
+                    }
+                }
+                cand = self.prev[cp];
+                steps += 1;
+            }
+
+            self.prev[pos] = self.head[h];
+            self.head[h] = pos as i32;
+
+            if best_len >= LZ_MIN_MATCH {
+                out.token_types.push(1);
+                out.match_lens.push((best_len - LZ_MIN_MATCH) as u16);
+                out.match_dists.push((best_dist - 1) as u32);
+                out.match_count += 1;
+
+                let insert_end = (pos + best_len).min(n.saturating_sub(3));
+                for p in (pos + 1)..insert_end {
+                    let hp = self.hash4(data, p);
+                    self.prev[p] = self.head[hp];
+                    self.head[hp] = p as i32;
+                }
+                pos += best_len;
+            } else {
+                out.token_types.push(0);
+                out.literals.push(data[pos]);
+                out.literal_count += 1;
+                pos += 1;
+            }
+        }
+
+        while pos < n {
+            out.token_types.push(0);
+            out.literals.push(data[pos]);
+            out.literal_count += 1;
+            pos += 1;
+        }
+
+        out
+    }
+}
+
+// ============================================================================
+// STAGE 2B: BYTE-LEVEL 32-BIT rANS WITH ORDER-1 ADAPTIVE CONTEXT MODELING
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct RansSymbol {
+    start: u32,
+    freq: u32,
+}
+
+struct Order1RansModel {
+    freqs: Vec<[u32; 256]>,
+    totals: [u32; 256],
+    cdf: Vec<[u32; 257]>,
+    dirty: [bool; 256],
+}
+
+impl Order1RansModel {
+    fn new() -> Self {
+        let mut freqs = vec![[1u32; 256]; 256];
+        let totals = [256u32; 256];
+        let mut cdf = vec![[0u32; 257]; 256];
+        for ctx in 0..256 {
+            let mut acc = 0u32;
+            for s in 0..256 {
+                cdf[ctx][s] = acc;
+                acc += freqs[ctx][s];
+            }
+            cdf[ctx][256] = acc;
+        }
+        Self {
+            freqs,
+            totals,
+            cdf,
+            dirty: [false; 256],
+        }
+    }
+
+    fn rebuild_ctx(&mut self, ctx: usize) {
+        let f = &mut self.freqs[ctx];
+        let mut sum: u32 = f.iter().sum();
+        if sum > RANS_SCALE {
+            let mut new_sum = 0u32;
+            for s in 0..256 {
+                let scaled = ((f[s] as u64 * RANS_SCALE as u64) / sum as u64).max(1) as u32;
+                f[s] = scaled;
+                new_sum += scaled;
+            }
+            sum = new_sum;
+        }
+        while sum < RANS_SCALE {
+            let mut best_s = 0usize;
+            let mut best_v = f[0];
+            for s in 1..256 {
+                if f[s] > best_v {
+                    best_v = f[s];
+                    best_s = s;
+                }
+            }
+            f[best_s] += 1;
+            sum += 1;
+        }
+        while sum > RANS_SCALE {
+            let mut best_s = 0usize;
+            let mut best_v = f[0];
+            for s in 1..256 {
+                if f[s] > best_v {
+                    best_v = f[s];
+                    best_s = s;
+                }
+            }
+            if f[best_s] > 1 {
+                f[best_s] -= 1;
+                sum -= 1;
+            } else {
+                break;
+            }
+        }
+        self.totals[ctx] = sum;
+        let mut acc = 0u32;
+        for s in 0..256 {
+            self.cdf[ctx][s] = acc;
+            acc += f[s];
+        }
+        self.cdf[ctx][256] = acc;
+        self.dirty[ctx] = false;
+    }
+
+    #[inline]
+    fn get_symbol(&mut self, ctx: usize, sym: u8) -> RansSymbol {
+        if self.dirty[ctx] {
+            self.rebuild_ctx(ctx);
+        }
+        let s = sym as usize;
+        RansSymbol {
+            start: self.cdf[ctx][s],
+            freq: self.freqs[ctx][s],
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, ctx: usize, sym: u8) {
+        let s = sym as usize;
+        self.freqs[ctx][s] = self.freqs[ctx][s].saturating_add(8);
+        self.totals[ctx] += 8;
+        if self.totals[ctx] >= RANS_SCALE + 64 {
+            self.rebuild_ctx(ctx);
+        } else {
+            self.dirty[ctx] = true;
+        }
+    }
+
+    #[inline]
+    fn find_symbol(&mut self, ctx: usize, cum: u32) -> (u8, RansSymbol) {
+        if self.dirty[ctx] {
+            self.rebuild_ctx(ctx);
+        }
+        let cdf_ctx = &self.cdf[ctx];
+        let mut lo = 0usize;
+        let mut hi = 256usize;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf_ctx[mid] <= cum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let sym = RansSymbol {
+            start: cdf_ctx[lo],
+            freq: self.freqs[ctx][lo],
+        };
+        (lo as u8, sym)
+    }
+}
+
+struct RansEncoder {
+    state: u32,
+    out: Vec<u8>,
+}
+
+impl RansEncoder {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: RANS_L,
+            out: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn encode(&mut self, start: u32, freq: u32) {
+        let x_max = ((RANS_L >> RANS_SCALE_BITS) << 8) * freq;
+        while self.state >= x_max {
+            self.out.push((self.state & 0xFF) as u8);
+            self.state >>= 8;
+        }
+        let q = self.state / freq;
+        let r = self.state % freq;
+        self.state = q * RANS_SCALE + r + start;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.out.extend_from_slice(&self.state.to_le_bytes());
+        self.out.reverse();
+        self.out
+    }
+}
+
+fn rans_decode_stream<F>(payload: &[u8], count: usize, mut decode_one: F) -> io::Result<Vec<u8>>
+where
+    F: FnMut(u32) -> (u8, RansSymbol),
+{
+    if payload.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated rANS payload",
+        ));
+    }
+    let mut rev = Vec::with_capacity(payload.len());
+    rev.extend_from_slice(payload);
+    rev.reverse();
+
+    let mut state = u32::from_le_bytes([rev[0], rev[1], rev[2], rev[3]]);
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let cum = state & (RANS_SCALE - 1);
+        let (sym, s) = decode_one(cum);
+        out.push(sym);
+        state = s.freq * (state >> RANS_SCALE_BITS) + cum - s.start;
+        while state < RANS_L {
+            let b = if pos < rev.len() {
+                let v = rev[pos];
+                pos += 1;
+                v
+            } else {
+                0
+            };
+            state = (state << 8) | (b as u32);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_order1_rans(data: &[u8]) -> Vec<u8> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut model = Order1RansModel::new();
+    let mut ctx_hist = Vec::with_capacity(data.len());
+    let mut prev = 0u8;
+    for &b in data {
+        ctx_hist.push(prev);
+        prev = b;
+    }
+
+    let mut enc = RansEncoder::new(data.len() + 16);
+    for i in (0..data.len()).rev() {
+        let ctx = ctx_hist[i] as usize;
+        let sym = data[i];
+        let s = model.get_symbol(ctx, sym);
+        enc.encode(s.start, s.freq);
+        model.update(ctx, sym);
+    }
+    enc.finish()
+}
+
+fn decode_order1_rans(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut model = Order1RansModel::new();
+    let mut prev_ctx = 0usize;
+    rans_decode_stream(payload, expected_len, |cum| {
+        let (sym, s) = model.find_symbol(prev_ctx, cum);
+        model.update(prev_ctx, sym);
+        prev_ctx = sym as usize;
+        (sym, s)
+    })
+}
+
+fn encode_hybrid_fast_payload(stream: &LzTokenStream) -> Vec<u8> {
+    let types_enc = encode_order1_rans(&stream.token_types);
+    let lits_enc = encode_order1_rans(&stream.literals);
+
+    let mut lens_bytes = Vec::with_capacity(stream.match_lens.len() * 2);
+    for &l in &stream.match_lens {
+        lens_bytes.extend_from_slice(&l.to_le_bytes());
+    }
+    let lens_enc = encode_order1_rans(&lens_bytes);
+
+    let mut dists_bytes = Vec::with_capacity(stream.match_dists.len() * 4);
+    for &d in &stream.match_dists {
+        dists_bytes.extend_from_slice(&d.to_le_bytes());
+    }
+    let dists_enc = encode_order1_rans(&dists_bytes);
+
+    let mut out = Vec::with_capacity(
+        28 + types_enc.len() + lits_enc.len() + lens_enc.len() + dists_enc.len(),
+    );
+    out.extend_from_slice(&stream.literal_count.to_le_bytes());
+    out.extend_from_slice(&stream.match_count.to_le_bytes());
+    out.extend_from_slice(&(types_enc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(lits_enc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(lens_enc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(dists_enc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&types_enc);
+    out.extend_from_slice(&lits_enc);
+    out.extend_from_slice(&lens_enc);
+    out.extend_from_slice(&dists_enc);
+    out
+}
+
+fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if payload.len() < 24 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated HYBRID_FAST header",
+        ));
+    }
+    let lit_count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let match_count = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    let types_len = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
+    let lits_len = u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
+    let lens_len = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]) as usize;
+    let dists_len = u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
+
+    let mut off = 24usize;
+    let need = types_len
+        .checked_add(lits_len)
+        .and_then(|x| x.checked_add(lens_len))
+        .and_then(|x| x.checked_add(dists_len))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HYBRID_FAST size overflow"))?;
+    if off + need > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated HYBRID_FAST streams",
+        ));
+    }
+
+    let total_tokens = lit_count + match_count;
+    let token_types = decode_order1_rans(&payload[off..off + types_len], total_tokens)?;
+    off += types_len;
+    let literals = decode_order1_rans(&payload[off..off + lits_len], lit_count)?;
+    off += lits_len;
+    let lens_bytes = decode_order1_rans(&payload[off..off + lens_len], match_count * 2)?;
+    off += lens_len;
+    let dists_bytes = decode_order1_rans(&payload[off..off + dists_len], match_count * 4)?;
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut li = 0usize;
+    let mut mi = 0usize;
+
+    for &t in &token_types {
+        if t == 0 {
+            if li >= literals.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HYBRID_FAST literal underflow",
+                ));
+            }
+            out.push(literals[li]);
+            li += 1;
+        } else {
+            if mi >= match_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HYBRID_FAST match underflow",
+                ));
+            }
+            let l_off = mi * 2;
+            let d_off = mi * 4;
+            let mlen = u16::from_le_bytes([lens_bytes[l_off], lens_bytes[l_off + 1]]) as usize
+                + LZ_MIN_MATCH;
+            let dist = u32::from_le_bytes([
+                dists_bytes[d_off],
+                dists_bytes[d_off + 1],
+                dists_bytes[d_off + 2],
+                dists_bytes[d_off + 3],
+            ]) as usize
+                + 1;
+            mi += 1;
+
+            if dist == 0 || dist > out.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HYBRID_FAST invalid match distance {}", dist),
+                ));
+            }
+            for _ in 0..mlen {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "HYBRID_FAST length mismatch: expected {}, got {}",
+                expected_len,
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// LEGACY PAQ-STYLE CONTEXT MIXING (IFC9 BACKWARD-COMPATIBLE DECODER)
 // ============================================================================
 
 const SQUASH_KNOTS: [u16; 17] = [
-    2048, 2550, 2994, 3349, 3608, 3785, 3901, 3976, 4022,
-    4051, 4069, 4079, 4086, 4090, 4092, 4094, 4095,
+    2048, 2550, 2994, 3349, 3608, 3785, 3901, 3976, 4022, 4051, 4069, 4079, 4086, 4090, 4092,
+    4094, 4095,
 ];
 
 const INITIAL_WEIGHTS: [i32; NUM_ORDERS] = [
-    128, 192, 256, 320, 384, 448, 512, 576, // orders 0..7
-    224, 192, // sparse skip-1, skip-2
-    416, // word/token hash model
-    256, // run-length context model
+    128, 192, 256, 320, 384, 448, 512, 576, 224, 192, 416, 256,
 ];
 
 const SSE_BUCKETS: usize = 32;
 const SSE_CONTEXTS: usize = 32;
-const SSE_SIZE: usize = SSE_BUCKETS * SSE_CONTEXTS; // 1024 slots
+const SSE_SIZE: usize = SSE_BUCKETS * SSE_CONTEXTS;
 
 #[derive(Clone, Copy)]
 struct CtxSlot {
@@ -605,7 +1353,6 @@ fn build_stretch_table(squash: &[u16; 4096]) -> Box<[i16; 4096]> {
         } else if p >= 4095 {
             table[p] = 2047;
         } else {
-            // Binary search exact inverse on monotonic pure-integer squash table
             let target = p as u16;
             let mut lo = 0usize;
             let mut hi = 4095usize;
@@ -634,7 +1381,11 @@ struct ContextModel {
 
 impl ContextModel {
     fn new(ultra: bool) -> Self {
-        let slots = if ultra { ULTRA_ORDER_SLOTS } else { STD_ORDER_SLOTS };
+        let slots = if ultra {
+            ULTRA_ORDER_SLOTS
+        } else {
+            STD_ORDER_SLOTS
+        };
         let squash = build_squash_table();
         let stretch = build_stretch_table(&squash);
         let mut sse = Box::new([SseSlot { p: 2048, count: 0 }; SSE_SIZE]);
@@ -645,7 +1396,9 @@ impl ContextModel {
             }
         }
         Self {
-            tables: (0..NUM_ORDERS).map(|_| vec![CtxSlot::default(); slots]).collect(),
+            tables: (0..NUM_ORDERS)
+                .map(|_| vec![CtxSlot::default(); slots])
+                .collect(),
             order_mask: slots - 1,
             weights: INITIAL_WEIGHTS,
             sse,
@@ -670,29 +1423,23 @@ impl ContextModel {
         }
     }
 
-    /// Compute rolling FNV-1a hashes for orders 0..7 plus sparse, word, and run models.
     #[inline]
     fn compute_hashes(history: &[u8; 8], word_hash: u32, run_len: u32) -> [u32; NUM_ORDERS] {
         const FNV_OFFSET: u32 = 0x811C_9DC5;
         const FNV_PRIME: u32 = 0x0100_0193;
         let mut h = FNV_OFFSET;
         let mut hashes = [0u32; NUM_ORDERS];
-        // history[7] is the most recent byte, history[0] is oldest
         for order in 0..8 {
             let b = history[7 - order] as u32;
             h ^= b;
             h = h.wrapping_mul(FNV_PRIME);
             hashes[order] = h;
         }
-        // Model 8: Sparse skip-1 (byte[i-1], byte[i-3])
         let s1 = ((history[7] as u32) << 8) ^ (history[5] as u32);
         hashes[8] = s1.wrapping_mul(0x9E37_79B9) ^ 0x51F1_23A7;
-        // Model 9: Sparse skip-2 (byte[i-1], byte[i-4])
         let s2 = ((history[7] as u32) << 8) ^ (history[4] as u32);
         hashes[9] = s2.wrapping_mul(0x85EB_CA6B) ^ 0xC2B2_AE35;
-        // Model 10: Word/token rolling hash combined with last byte
         hashes[10] = word_hash.wrapping_mul(0x27D4_EB2D) ^ (history[7] as u32);
-        // Model 11: Run-length bucket + last two bytes
         let rbucket = (32 - run_len.min(64).leading_zeros()).min(7);
         let rctx = ((history[7] as u32) << 11) ^ ((history[6] as u32) << 3) ^ rbucket;
         hashes[11] = rctx.wrapping_mul(0x1656_67B1);
@@ -707,7 +1454,8 @@ impl ContextModel {
         let mut acc: i64 = 0;
 
         for order in 0..NUM_ORDERS {
-            let mixed = hashes[order].wrapping_mul(0x9E37_79B9) ^ bit_ctx.wrapping_mul(0x85EB_CA6B);
+            let mixed =
+                hashes[order].wrapping_mul(0x9E37_79B9) ^ bit_ctx.wrapping_mul(0x85EB_CA6B);
             let idx = (mixed as usize) & self.order_mask;
             let tag = mixed ^ (order as u32).wrapping_mul(0xC2B2_AE35);
             indices[order] = idx;
@@ -734,7 +1482,6 @@ impl ContextModel {
         let logit = (acc >> 10).clamp(-2047, 2047) as i32;
         let p_mix = self.squash[(logit + 2048) as usize] as u32;
 
-        // Secondary Symbol Estimation (SSE / APM)
         let bucket = ((p_mix as usize) >> 7).min(SSE_BUCKETS - 1);
         let sse_idx = (bucket << 5) | ((bit_ctx as usize) & (SSE_CONTEXTS - 1));
         let sse_slot = self.sse[sse_idx];
@@ -757,7 +1504,6 @@ impl ContextModel {
 
     #[inline]
     fn update(&mut self, pred: &MixPrediction, bit: u8) {
-        // 1. Update all 12 direct-mapped context tables with graceful bit-shift aging
         for order in 0..NUM_ORDERS {
             let slot = &mut self.tables[order][pred.indices[order]];
             let tag = pred.tags[order];
@@ -777,14 +1523,12 @@ impl ContextModel {
             }
         }
 
-        // 2. Online adaptive Logistic Mixer weight update
         let err = ((bit as i32) << PROB_BITS) - (pred.p_mix as i32);
         for order in 0..NUM_ORDERS {
             let delta = ((err as i64) * (pred.stretched[order] as i64)) >> 19;
             self.weights[order] = (self.weights[order] + (delta as i32)).clamp(-2048, 4096);
         }
 
-        // 3. Update SSE/APM calibration slot
         let sse_slot = &mut self.sse[pred.sse_idx];
         let target = if bit == 1 { 4095i32 } else { 1i32 };
         let cur = sse_slot.p as i32;
@@ -792,10 +1536,6 @@ impl ContextModel {
         sse_slot.count = sse_slot.count.saturating_add(1);
     }
 }
-
-// ============================================================================
-// LONG-RANGE MATCH MODEL (Fixed 64K Hash Chain per Chunk)
-// ============================================================================
 
 struct MatchModel {
     head: Vec<i32>,
@@ -810,8 +1550,16 @@ struct MatchModel {
 
 impl MatchModel {
     fn new(ultra: bool) -> Self {
-        let win = if ultra { ULTRA_MATCH_WIN } else { STD_MATCH_WIN };
-        let max_steps = if ultra { ULTRA_CHAIN_STEPS } else { STD_CHAIN_STEPS };
+        let win = if ultra {
+            ULTRA_MATCH_WIN
+        } else {
+            STD_MATCH_WIN
+        };
+        let max_steps = if ultra {
+            ULTRA_CHAIN_STEPS
+        } else {
+            STD_CHAIN_STEPS
+        };
         Self {
             head: vec![-1; win],
             chain: vec![-1; win],
@@ -845,7 +1593,6 @@ impl MatchModel {
             self.match_len = 0;
             return;
         }
-        // Extend existing match if still active
         if let Some(mp) = self.match_pos {
             if mp < pos && buf[mp - 1] == buf[pos - 1] {
                 self.match_len = (self.match_len + 1).min(MAX_MATCH_LEN);
@@ -853,7 +1600,6 @@ impl MatchModel {
                 return;
             }
         }
-        // Search 64K hash chain for best backward match
         let h = self.hash3(buf[pos - 3], buf[pos - 2], buf[pos - 1]);
         let mut cand = self.head[h];
         let mut best_pos: Option<usize> = None;
@@ -891,7 +1637,6 @@ impl MatchModel {
         }
     }
 
-    /// Boost base probability using quadratic/cubic scaling when a match is active.
     #[inline]
     fn blend_prob(&self, base_p1: u32, bit_index: usize) -> u32 {
         if self.match_pos.is_none() || self.match_len < 3 {
@@ -899,7 +1644,6 @@ impl MatchModel {
         }
         let predicted_bit = (self.active_byte >> bit_index) & 1;
         let l = self.match_len.min(MAX_MATCH_LEN) as u64;
-        // Quadratic/cubic-inspired confidence weight in [0, 3968]
         let conf = ((l * l * 48) + (l * l * l / 32)).min(3800) as u32;
         let match_p1 = if predicted_bit == 1 {
             (PROB_SCALE as u32) - 2
@@ -936,45 +1680,6 @@ impl MatchModel {
     }
 }
 
-// ============================================================================
-// 64-BIT ARITHMETIC CODER (Exact u128 Intermediate Subdivision)
-// ============================================================================
-
-struct BitWriter {
-    buf: Vec<u8>,
-    cur: u8,
-    bits: u8,
-}
-
-impl BitWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-            cur: 0,
-            bits: 0,
-        }
-    }
-
-    #[inline]
-    fn write_bit(&mut self, bit: u8) {
-        self.cur = (self.cur << 1) | (bit & 1);
-        self.bits += 1;
-        if self.bits == 8 {
-            self.buf.push(self.cur);
-            self.cur = 0;
-            self.bits = 0;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        if self.bits > 0 {
-            self.cur <<= 8 - self.bits;
-            self.buf.push(self.cur);
-        }
-        self.buf
-    }
-}
-
 struct BitReader<'a> {
     data: &'a [u8],
     byte_idx: usize,
@@ -1002,73 +1707,6 @@ impl<'a> BitReader<'a> {
             self.byte_idx += 1;
         }
         bit as u64
-    }
-}
-
-struct ArithmeticEncoder {
-    low: u64,
-    high: u64,
-    pending: u64,
-    writer: BitWriter,
-}
-
-impl ArithmeticEncoder {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            low: 0,
-            high: u64::MAX,
-            pending: 0,
-            writer: BitWriter::with_capacity(cap),
-        }
-    }
-
-    #[inline]
-    fn emit_bit_plus_follow(&mut self, bit: u8) {
-        self.writer.write_bit(bit);
-        let opp = bit ^ 1;
-        while self.pending > 0 {
-            self.writer.write_bit(opp);
-            self.pending -= 1;
-        }
-    }
-
-    #[inline]
-    fn encode_bit(&mut self, bit: u8, p1: u32) {
-        let range = (self.high as u128) - (self.low as u128) + 1;
-        let delta = ((range * (p1 as u128)) >> PROB_BITS) as u64;
-        let mid = self.low + delta - 1;
-        if bit == 1 {
-            self.high = mid;
-        } else {
-            self.low = mid + 1;
-        }
-        loop {
-            if self.high < HALF {
-                self.emit_bit_plus_follow(0);
-                self.low <<= 1;
-                self.high = (self.high << 1) | 1;
-            } else if self.low >= HALF {
-                self.emit_bit_plus_follow(1);
-                self.low = (self.low - HALF) << 1;
-                self.high = ((self.high - HALF) << 1) | 1;
-            } else if self.low >= QUARTER && self.high < THREE_QUARTERS {
-                self.pending += 1;
-                self.low = (self.low - QUARTER) << 1;
-                self.high = ((self.high - QUARTER) << 1) | 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.pending += 1;
-        if self.low < QUARTER {
-            self.emit_bit_plus_follow(0);
-        } else {
-            self.emit_bit_plus_follow(1);
-        }
-        self.writer.finish()
     }
 }
 
@@ -1127,17 +1765,6 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 }
 
-// ============================================================================
-// CHUNK COMPRESSOR / DECOMPRESSOR
-// ============================================================================
-
-struct CompressedChunk {
-    flags: u8,
-    orig_len: u32,
-    crc: u32,
-    payload: Vec<u8>,
-}
-
 #[inline]
 fn update_word_hash(word_hash: &mut u32, byte: u8) {
     let is_word = byte.is_ascii_alphanumeric() || byte == b'_';
@@ -1147,44 +1774,6 @@ fn update_word_hash(word_hash: &mut u32, byte: u8) {
     } else {
         *word_hash = 0x811C_9DC5;
     }
-}
-
-fn entropy_encode_bytes(data: &[u8], model: &mut ContextModel, matcher: &mut MatchModel) -> Vec<u8> {
-    model.reset();
-    matcher.reset();
-    let mut enc = ArithmeticEncoder::with_capacity(data.len() / 2 + 64);
-    let mut history = [0u8; 8];
-    let mut word_hash: u32 = 0x811C_9DC5;
-    let mut run_len: u32 = 0;
-
-    for pos in 0..data.len() {
-        let hashes = ContextModel::compute_hashes(&history, word_hash, run_len);
-        matcher.prepare_byte(data, pos);
-        let byte = data[pos];
-        let mut partial: u32 = 1;
-
-        for bit_idx in (0..8).rev() {
-            let bit = (byte >> bit_idx) & 1;
-            let pred = model.mix_and_predict(&hashes, partial);
-            let p1 = matcher.blend_prob(pred.p_final, bit_idx);
-            enc.encode_bit(bit, p1);
-            model.update(&pred, bit);
-            matcher.notify_bit(bit_idx, bit);
-            partial = (partial << 1) | (bit as u32);
-        }
-
-        matcher.finish_byte(data, pos);
-        if byte == history[7] {
-            run_len = run_len.saturating_add(1);
-        } else {
-            run_len = 1;
-        }
-        update_word_hash(&mut word_hash, byte);
-        history.copy_within(1..8, 0);
-        history[7] = byte;
-    }
-
-    enc.finish()
 }
 
 fn entropy_decode_bytes(
@@ -1232,7 +1821,18 @@ fn entropy_decode_bytes(
     out
 }
 
-fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel, ultra: bool) -> CompressedChunk {
+// ============================================================================
+// CHUNK COMPRESSOR / DECOMPRESSOR
+// ============================================================================
+
+struct CompressedChunk {
+    flags: u8,
+    orig_len: u32,
+    crc: u32,
+    payload: Vec<u8>,
+}
+
+fn compress_chunk(raw: &[u8], lz: &mut FastLzMatcher, ultra: bool) -> CompressedChunk {
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
@@ -1245,11 +1845,13 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         };
     }
 
-    // 0. Domain-aware lossless zlib/FlateDecode unwrap (beats DEFLATE inside PDFs/ZIPs/PNGs)
     if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
-        let mut p = Vec::with_capacity(4 + unwrapped.len());
+        let stream = lz.compress_lz77(&unwrapped);
+        let coded_stream = encode_hybrid_fast_payload(&stream);
+        let mut p = Vec::with_capacity(5 + coded_stream.len());
+        p.push(1u8);
         p.extend_from_slice(&(unwrapped.len() as u32).to_le_bytes());
-        p.extend_from_slice(&entropy_encode_bytes(&unwrapped, model, matcher));
+        p.extend_from_slice(&coded_stream);
         if p.len() < raw.len() {
             return CompressedChunk {
                 flags: FLAG_ZLIB_UNWRAP,
@@ -1262,7 +1864,6 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
 
     let ent = shannon_entropy(raw);
     if ent >= HIGH_ENTROPY_THRESHOLD {
-        // High-entropy bypass (already-compressed media, encrypted or random data)
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -1271,13 +1872,11 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         };
     }
 
-    // Fast 32 KB trial probe for borderline high-entropy chunks (e.g., scanned JPEG PDFs
-    // mixed with small PDF headers): keeps ~100 MB/s speed while preserving full v2.0 ratio
-    // on genuinely compressible files.
     if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
         let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
         let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
-        let sample_coded = entropy_encode_bytes(sample, model, matcher);
+        let sample_stream = lz.compress_lz77(sample);
+        let sample_coded = encode_hybrid_fast_payload(&sample_stream);
         if sample_coded.len() * 100 >= sample.len() * 99 {
             return CompressedChunk {
                 flags: FLAG_STORE,
@@ -1288,37 +1887,31 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         }
     }
 
-    // Choose adaptive pre-processor transform (pick best of Dynamic Dict vs TextFold on text)
-    let (flags, transformed) = if is_text_like(raw) {
-        let folded = text_fold_encode(raw);
-        let dyn_opt = dyn_dict_encode(raw);
-        match dyn_opt {
-            Some(d) if d.len() < folded.len() && d.len() < raw.len() => (FLAG_DICT_CM, d),
-            _ if folded.len() < raw.len() => (FLAG_TEXT_FOLD, folded),
-            _ => (FLAG_RAW_CM, raw.to_vec()),
+    let (word_encoded, stage1_data): (u8, Vec<u8>) = if is_text_like(raw) {
+        if let Some(w) = fast_word_encode(raw) {
+            (1u8, w)
+        } else {
+            (0u8, raw.to_vec())
         }
     } else {
         let delta = delta_encode(raw);
         let delta_ent = shannon_entropy(&delta);
         if ent > 2.0 && delta_ent + 0.15 < ent {
-            (FLAG_DELTA, delta)
+            (2u8, delta)
         } else {
-            (FLAG_RAW_CM, raw.to_vec())
+            (0u8, raw.to_vec())
         }
     };
 
-    // Compress transformed stream; store raw if arithmetic coder doesn't beat original size
-    let coded = if flags == FLAG_TEXT_FOLD || flags == FLAG_DICT_CM {
-        // Prefix transformed length (u32 LE) so decoder knows exact folded stream size
-        let mut p = Vec::with_capacity(4 + transformed.len() / 2 + 64);
-        p.extend_from_slice(&(transformed.len() as u32).to_le_bytes());
-        p.extend_from_slice(&entropy_encode_bytes(&transformed, model, matcher));
-        p
-    } else {
-        entropy_encode_bytes(&transformed, model, matcher)
-    };
+    let stream = lz.compress_lz77(&stage1_data);
+    let rans_payload = encode_hybrid_fast_payload(&stream);
 
-    if coded.len() >= raw.len() {
+    let mut payload = Vec::with_capacity(5 + rans_payload.len());
+    payload.push(word_encoded);
+    payload.extend_from_slice(&(stage1_data.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&rans_payload);
+
+    if payload.len() >= raw.len() {
         CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -1327,10 +1920,10 @@ fn compress_chunk(raw: &[u8], model: &mut ContextModel, matcher: &mut MatchModel
         }
     } else {
         CompressedChunk {
-            flags,
+            flags: FLAG_HYBRID_FAST,
             orig_len,
             crc,
-            payload: coded,
+            payload,
         }
     }
 }
@@ -1357,6 +1950,29 @@ fn decompress_chunk(
             }
             payload.to_vec()
         }
+        FLAG_HYBRID_FAST => {
+            if payload.len() < 5 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated HYBRID_FAST chunk header",
+                ));
+            }
+            let mode_tag = payload[0];
+            let stage1_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            let stage1_data = decode_hybrid_fast_payload(&payload[5..], stage1_len)?;
+            match mode_tag {
+                0 => stage1_data,
+                1 => fast_word_decode(&stage1_data, orig_len)?,
+                2 => delta_decode(&stage1_data),
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Unknown HYBRID_FAST stage-1 tag: {}", other),
+                    ));
+                }
+            }
+        }
         FLAG_TEXT_FOLD => {
             if payload.len() < 4 {
                 return Err(io::Error::new(
@@ -1364,12 +1980,16 @@ fn decompress_chunk(
                     "Truncated TextFold chunk header",
                 ));
             }
-            let folded_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let folded_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
             let folded = entropy_decode_bytes(&payload[4..], folded_len, model, matcher);
             text_fold_decode(&folded, orig_len).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("corrupted archive (CRC32 integrity failed before checksum): {}", e),
+                    format!(
+                        "corrupted archive (CRC32 integrity failed before checksum): {}",
+                        e
+                    ),
                 )
             })?
         }
@@ -1385,24 +2005,36 @@ fn decompress_chunk(
                     "Truncated DICT_CM chunk header",
                 ));
             }
-            let d_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let d_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
             let dict_stream = entropy_decode_bytes(&payload[4..], d_len, model, matcher);
             dyn_dict_decode(&dict_stream, orig_len).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("corrupted archive (CRC32 integrity failed in DICT_CM): {}", e),
+                    format!(
+                        "corrupted archive (CRC32 integrity failed in DICT_CM): {}",
+                        e
+                    ),
                 )
             })?
         }
         FLAG_ZLIB_UNWRAP => {
-            if payload.len() < 4 {
+            if payload.len() < 5 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Truncated ZLIB_UNWRAP chunk header",
                 ));
             }
-            let unw_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-            let unwrapped = entropy_decode_bytes(&payload[4..], unw_len, model, matcher);
+            let sub_fmt = payload[0];
+            let unw_len =
+                u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+            let unwrapped = if sub_fmt == 1 {
+                decode_hybrid_fast_payload(&payload[5..], unw_len)?
+            } else {
+                let legacy_len =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                entropy_decode_bytes(&payload[4..], legacy_len, model, matcher)
+            };
             deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1437,8 +2069,14 @@ fn decompress_chunk(
 // ============================================================================
 
 enum DirEntryItem {
-    File { full_path: PathBuf, rel_path: String, size: u64 },
-    EmptyDir { rel_path: String },
+    File {
+        full_path: PathBuf,
+        rel_path: String,
+        size: u64,
+    },
+    EmptyDir {
+        rel_path: String,
+    },
 }
 
 fn normalize_rel_path(base: &Path, path: &Path) -> io::Result<String> {
@@ -1464,7 +2102,6 @@ fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
             "Invalid empty or NUL path in archive",
         ));
     }
-    // Block Windows drive letters and leading slashes
     let normalized = raw.replace('\\', "/");
     if normalized.starts_with('/') {
         return Err(io::Error::new(
@@ -1494,7 +2131,11 @@ fn sanitize_rel_path(raw: &str) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-fn collect_dir_entries(base: &Path, cur: &Path, out: &mut Vec<DirEntryItem>) -> io::Result<usize> {
+fn collect_dir_entries(
+    base: &Path,
+    cur: &Path,
+    out: &mut Vec<DirEntryItem>,
+) -> io::Result<usize> {
     let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     let mut child_count = 0usize;
@@ -1525,10 +2166,12 @@ fn collect_dir_entries(base: &Path, cur: &Path, out: &mut Vec<DirEntryItem>) -> 
 }
 
 fn estimate_archive_stream_size(items: &[DirEntryItem]) -> u64 {
-    let mut total = 1u64; // EndOfArchive byte
+    let mut total = 1u64;
     for item in items {
         match item {
-            DirEntryItem::File { rel_path, size, .. } => {
+            DirEntryItem::File {
+                rel_path, size, ..
+            } => {
                 total += 1 + 2 + (rel_path.len() as u64) + 8 + *size;
             }
             DirEntryItem::EmptyDir { rel_path } => {
@@ -1539,7 +2182,6 @@ fn estimate_archive_stream_size(items: &[DirEntryItem]) -> u64 {
     total
 }
 
-/// Chunked writer that accumulates bytes from the virtual pack stream into CHUNK_SIZE blocks.
 struct ChunkEmitter<'a> {
     buf: Vec<u8>,
     seq: usize,
@@ -1570,11 +2212,12 @@ impl<'a> ChunkEmitter<'a> {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
-            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK_SIZE));
+            let mut next_buf = Vec::with_capacity(CHUNK_SIZE);
+            std::mem::swap(&mut self.buf, &mut next_buf);
             let seq = self.seq;
             self.seq += 1;
             self.tx
-                .send((seq, chunk))
+                .send((seq, next_buf))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Worker channel closed"))?;
         }
         Ok(())
@@ -1592,7 +2235,7 @@ fn stream_input_into_chunks(
     let mut io_buf = vec![0u8; IO_BUF_SIZE];
 
     if mode == MODE_SINGLE_FILE {
-        let mut f = BufReader::new(File::open(input_path)?);
+        let mut f = BufReader::with_capacity(IO_BUF_SIZE, File::open(input_path)?);
         loop {
             let n = f.read(&mut io_buf)?;
             if n == 0 {
@@ -1635,7 +2278,7 @@ fn stream_input_into_chunks(
                     emitter.push_bytes(&size.to_le_bytes())?;
                     total_bytes += 1 + 2 + pb.len() as u64 + 8;
 
-                    let mut f = BufReader::new(File::open(full_path)?);
+                    let mut f = BufReader::with_capacity(IO_BUF_SIZE, File::open(full_path)?);
                     let mut written = 0u64;
                     loop {
                         let n = f.read(&mut io_buf)?;
@@ -1677,7 +2320,12 @@ fn detect_threads(override_threads: Option<usize>) -> usize {
         .max(1)
 }
 
-fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io::Result<(u64, u64, u8, usize)> {
+fn compress_path(
+    input: &Path,
+    output: &Path,
+    threads: usize,
+    ultra: bool,
+) -> io::Result<(u64, u64, u8, usize)> {
     let meta = fs::metadata(input)?;
     let (mode, dir_items, expected_total) = if meta.is_dir() {
         let mut items = Vec::new();
@@ -1691,15 +2339,13 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
     let num_threads = threads.max(1);
     let mut out_file = BufWriter::with_capacity(IO_BUF_SIZE, File::create(output)?);
 
-    // Write Global Header: [Magic 4B] [ArchiveMode 1B] [OriginalTotalBytes 8B]
     out_file.write_all(MAGIC)?;
     let header_mode = mode | if ultra { ULTRA_MODE_BIT } else { 0 };
     out_file.write_all(&[header_mode])?;
     out_file.write_all(&expected_total.to_le_bytes())?;
     let mut comp_total: u64 = 4 + 1 + 8;
 
-    // Bounded channels to keep mobile RAM strictly capped (< 65 MB)
-    let chan_cap = num_threads.min(2).max(1);
+    let chan_cap = (num_threads * 2).max(2);
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(chan_cap);
     let (res_tx, res_rx) = mpsc::sync_channel::<(usize, CompressedChunk)>(chan_cap);
     let shared_rx = Arc::new(Mutex::new(job_rx));
@@ -1709,8 +2355,7 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
         let rx = Arc::clone(&shared_rx);
         let tx = res_tx.clone();
         handles.push(thread::spawn(move || {
-            let mut model = ContextModel::new(ultra);
-            let mut matcher = MatchModel::new(ultra);
+            let mut lz = FastLzMatcher::new(ultra);
             loop {
                 let item = {
                     let guard = rx.lock().expect("job channel mutex poisoned");
@@ -1718,7 +2363,7 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
                 };
                 match item {
                     Ok((seq, raw)) => {
-                        let comp = compress_chunk(&raw, &mut model, &mut matcher, ultra);
+                        let comp = compress_chunk(&raw, &mut lz, ultra);
                         if tx.send((seq, comp)).is_err() {
                             break;
                         }
@@ -1730,14 +2375,12 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
     }
     drop(res_tx);
 
-    // Producer thread streams file or virtual directory pack into chunks
     let input_owned = input.to_path_buf();
     let producer_res = thread::scope(|s| {
         let prod_handle = s.spawn(move || {
             stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), job_tx)
         });
 
-        // Writer loop preserves exact ascending chunk sequence
         let mut next_seq = 0usize;
         let mut reorder: BTreeMap<usize, CompressedChunk> = BTreeMap::new();
         let mut chunks_written = 0usize;
@@ -1775,7 +2418,6 @@ fn compress_path(input: &Path, output: &Path, threads: usize, ultra: bool) -> io
         ));
     }
 
-    // End-of-Stream Marker
     out_file.write_all(&[EOS_MARKER])?;
     out_file.flush()?;
     comp_total += 1;
@@ -2035,7 +2677,10 @@ fn list_archive(input: &Path) -> io::Result<()> {
     if mode == MODE_SINGLE_FILE {
         stream.skip_bytes(expected_total)?;
         stream.finish_eos()?;
-        println!("  [FILE] {:>12} bytes  (single-file payload)", expected_total);
+        println!(
+            "  [FILE] {:>12} bytes  (single-file payload)",
+            expected_total
+        );
         return Ok(());
     }
 
@@ -2198,7 +2843,14 @@ fn benchmark_path(input: &Path, threads: usize, ultra: bool) -> io::Result<()> {
     };
 
     println!("IFC9 Benchmark PASSED (bit-exact verified)");
-    println!("  Mode           : {}", if ultra { "ULTRA (256K ctx, 4MB match, 2-tier dict)" } else { "STANDARD (mobile <65MB RAM)" });
+    println!(
+        "  Mode           : {}",
+        if ultra {
+            "ULTRA (16MB LZ77 + O(1) Word4K + Order-1 rANS)"
+        } else {
+            "HYBRID_FAST (16MB chunks, O(1) Word4K + Order-1 rANS)"
+        }
+    );
     println!("  Threads        : {}", threads);
     println!("  Chunks         : {}", chunks);
     println!("  Original Size  : {} bytes ({:.3} MB)", orig_bytes, mb);
