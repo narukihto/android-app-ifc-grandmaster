@@ -907,140 +907,13 @@ impl FastLzMatcher {
 }
 
 // ============================================================================
-// STAGE 2B: BYTE-LEVEL 32-BIT rANS WITH ORDER-1 ADAPTIVE CONTEXT MODELING
+// STAGE 2B: BYTE-LEVEL 32-BIT rANS (STATIC FREQUENCY TABLE PER STREAM)
 // ============================================================================
 
 #[derive(Clone, Copy)]
 struct RansSymbol {
     start: u32,
     freq: u32,
-}
-
-struct Order1RansModel {
-    freqs: Vec<[u32; 256]>,
-    totals: [u32; 256],
-    cdf: Vec<[u32; 257]>,
-    dirty: [bool; 256],
-}
-
-impl Order1RansModel {
-    fn new() -> Self {
-        let base_freq = RANS_SCALE / 256; // 16 * 256 = 4096 == RANS_SCALE
-        let freqs = vec![[base_freq; 256]; 256];
-        let totals = [RANS_SCALE; 256];
-        let mut cdf = vec![[0u32; 257]; 256];
-        for ctx in 0..256 {
-            let mut acc = 0u32;
-            for s in 0..256 {
-                cdf[ctx][s] = acc;
-                acc += freqs[ctx][s];
-            }
-            cdf[ctx][256] = acc;
-        }
-        Self {
-            freqs,
-            totals,
-            cdf,
-            dirty: [false; 256],
-        }
-    }
-
-    fn rebuild_ctx(&mut self, ctx: usize) {
-        let f = &mut self.freqs[ctx];
-        let mut sum: u32 = f.iter().sum();
-        if sum > RANS_SCALE {
-            let mut new_sum = 0u32;
-            for s in 0..256 {
-                let scaled = ((f[s] as u64 * RANS_SCALE as u64) / sum as u64).max(1) as u32;
-                f[s] = scaled;
-                new_sum += scaled;
-            }
-            sum = new_sum;
-        }
-        while sum < RANS_SCALE {
-            let mut best_s = 0usize;
-            let mut best_v = f[0];
-            for s in 1..256 {
-                if f[s] > best_v {
-                    best_v = f[s];
-                    best_s = s;
-                }
-            }
-            f[best_s] += 1;
-            sum += 1;
-        }
-        while sum > RANS_SCALE {
-            let mut best_s = 0usize;
-            let mut best_v = f[0];
-            for s in 1..256 {
-                if f[s] > best_v {
-                    best_v = f[s];
-                    best_s = s;
-                }
-            }
-            if f[best_s] > 1 {
-                f[best_s] -= 1;
-                sum -= 1;
-            } else {
-                break;
-            }
-        }
-        self.totals[ctx] = sum;
-        let mut acc = 0u32;
-        for s in 0..256 {
-            self.cdf[ctx][s] = acc;
-            acc += f[s];
-        }
-        self.cdf[ctx][256] = acc;
-        self.dirty[ctx] = false;
-    }
-
-    #[inline]
-    fn get_symbol(&mut self, ctx: usize, sym: u8) -> RansSymbol {
-        if self.dirty[ctx] {
-            self.rebuild_ctx(ctx);
-        }
-        let s = sym as usize;
-        RansSymbol {
-            start: self.cdf[ctx][s],
-            freq: self.freqs[ctx][s],
-        }
-    }
-
-    #[inline]
-    fn update(&mut self, ctx: usize, sym: u8) {
-        let s = sym as usize;
-        self.freqs[ctx][s] = self.freqs[ctx][s].saturating_add(8);
-        self.totals[ctx] += 8;
-        if self.totals[ctx] >= RANS_SCALE + 64 {
-            self.rebuild_ctx(ctx);
-        } else {
-            self.dirty[ctx] = true;
-        }
-    }
-
-    #[inline]
-    fn find_symbol(&mut self, ctx: usize, cum: u32) -> (u8, RansSymbol) {
-        if self.dirty[ctx] {
-            self.rebuild_ctx(ctx);
-        }
-        let cdf_ctx = &self.cdf[ctx];
-        let mut lo = 0usize;
-        let mut hi = 256usize;
-        while lo + 1 < hi {
-            let mid = (lo + hi) >> 1;
-            if cdf_ctx[mid] <= cum {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let sym = RansSymbol {
-            start: cdf_ctx[lo],
-            freq: self.freqs[ctx][lo],
-        };
-        (lo as u8, sym)
-    }
 }
 
 struct RansEncoder {
@@ -1112,40 +985,133 @@ where
     Ok(out)
 }
 
+fn build_static_freqs(data: &[u8]) -> [u32; 256] {
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let mut freqs = [1u32; 256];
+    let total_counts: u64 = counts.iter().sum();
+    if total_counts == 0 {
+        let base = RANS_SCALE / 256;
+        freqs.fill(base.max(1));
+        return freqs;
+    }
+
+    let mut sum = 0u32;
+    for i in 0..256 {
+        let f = (((counts[i] as u128) * ((RANS_SCALE - 256) as u128)) / (total_counts as u128))
+            as u32
+            + 1;
+        freqs[i] = f;
+        sum += f;
+    }
+
+    while sum < RANS_SCALE {
+        let mut best = 0usize;
+        for i in 1..256 {
+            if counts[i] > counts[best] {
+                best = i;
+            }
+        }
+        freqs[best] += 1;
+        sum += 1;
+    }
+    while sum > RANS_SCALE {
+        let mut best = 0usize;
+        for i in 1..256 {
+            if freqs[i] > freqs[best] {
+                best = i;
+            }
+        }
+        if freqs[best] > 1 {
+            freqs[best] -= 1;
+            sum -= 1;
+        } else {
+            break;
+        }
+    }
+    freqs
+}
+
+fn build_cdf_from_freqs(freqs: &[u32; 256]) -> [u32; 257] {
+    let mut cdf = [0u32; 257];
+    let mut acc = 0u32;
+    for i in 0..256 {
+        cdf[i] = acc;
+        acc += freqs[i];
+    }
+    cdf[256] = acc;
+    cdf
+}
+
 fn encode_order1_rans(data: &[u8]) -> Vec<u8> {
     if data.is_empty() {
         return Vec::new();
     }
-    let mut model = Order1RansModel::new();
-    let mut ctx_hist = Vec::with_capacity(data.len());
-    let mut prev = 0u8;
-    for &b in data {
-        ctx_hist.push(prev);
-        prev = b;
-    }
+    let freqs = build_static_freqs(data);
+    let cdf = build_cdf_from_freqs(&freqs);
 
-    let mut enc = RansEncoder::new(data.len() + 16);
-    for i in (0..data.len()).rev() {
-        let ctx = ctx_hist[i] as usize;
-        let sym = data[i];
-        let s = model.get_symbol(ctx, sym);
-        enc.encode(s.start, s.freq);
-        model.update(ctx, sym);
+    let mut enc = RansEncoder::new(data.len() + 1024);
+    for &sym in data.iter().rev() {
+        let s = sym as usize;
+        enc.encode(cdf[s], freqs[s]);
     }
-    enc.finish()
+    let stream = enc.finish();
+
+    let mut out = Vec::with_capacity(256 * 2 + stream.len());
+    for &f in &freqs {
+        let packed = (f - 1).min(u16::MAX as u32) as u16;
+        out.extend_from_slice(&packed.to_le_bytes());
+    }
+    out.extend_from_slice(&stream);
+    out
 }
 
 fn decode_order1_rans(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if expected_len == 0 {
         return Ok(Vec::new());
     }
-    let mut model = Order1RansModel::new();
-    let mut prev_ctx = 0usize;
-    rans_decode_stream(payload, expected_len, |cum| {
-        let (sym, s) = model.find_symbol(prev_ctx, cum);
-        model.update(prev_ctx, sym);
-        prev_ctx = sym as usize;
-        (sym, s)
+    const HEADER_BYTES: usize = 256 * 2;
+    if payload.len() < HEADER_BYTES + 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated rANS frequency header",
+        ));
+    }
+
+    let mut freqs = [1u32; 256];
+    let mut sum = 0u32;
+    for i in 0..256 {
+        let packed = u16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]) as u32;
+        let f = packed + 1;
+        freqs[i] = f;
+        sum += f;
+    }
+    if sum != RANS_SCALE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid rANS frequency sum: {}", sum),
+        ));
+    }
+    let cdf = build_cdf_from_freqs(&freqs);
+
+    rans_decode_stream(&payload[HEADER_BYTES..], expected_len, |cum| {
+        let mut lo = 0usize;
+        let mut hi = 256usize;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if cdf[mid] <= cum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let sym = RansSymbol {
+            start: cdf[lo],
+            freq: freqs[lo],
+        };
+        (lo as u8, sym)
     })
 }
 
@@ -2855,9 +2821,9 @@ fn benchmark_path(input: &Path, threads: usize, ultra: bool) -> io::Result<()> {
     println!(
         "  Mode           : {}",
         if ultra {
-            "ULTRA (16MB LZ77 + O(1) Word4K + Order-1 rANS)"
+            "ULTRA (16MB LZ77 + O(1) Word4K + Static rANS)"
         } else {
-            "HYBRID_FAST (16MB chunks, O(1) Word4K + Order-1 rANS)"
+            "HYBRID_FAST (16MB chunks, O(1) Word4K + Static rANS)"
         }
     );
     println!("  Threads        : {}", threads);
