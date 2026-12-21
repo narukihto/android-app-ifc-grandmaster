@@ -2376,7 +2376,7 @@ fn entropy_decode_bytes(
 }
 
 // ============================================================================
-// SINGLE-PATH CHUNK COMPRESSOR (FIXED DELTA + EXACT OMEGA_MAX)
+// SINGLE-PATH CHUNK COMPRESSOR (DELTA BEFORE HIGH-ENTROPY + EXACT OMEGA_MAX)
 // ============================================================================
 
 struct CompressedChunk {
@@ -2422,46 +2422,10 @@ fn compress_chunk(
         }
     }
 
-    let ent = shannon_entropy(raw);
-    if ent >= HIGH_ENTROPY_THRESHOLD {
-        return CompressedChunk {
-            flags: FLAG_STORE,
-            orig_len,
-            crc,
-            payload: raw.to_vec(),
-        };
-    }
+    let text_like = is_text_like(raw) || is_wiki_xml_chunk(raw);
 
-    if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
-        let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
-        let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
-        let coded = encode_hybrid_fast_payload(&lz.compress_lz77(sample));
-        let ratio_ok = coded.len() * 100 < sample.len() * 99;
-        drop(coded);
-        if !ratio_ok {
-            return CompressedChunk {
-                flags: FLAG_STORE,
-                orig_len,
-                crc,
-                payload: raw.to_vec(),
-            };
-        }
-    }
-
-    // 1. Structured XML / Text -> OMEGA_MAX
-    if is_text_like(raw) || is_wiki_xml_chunk(raw) {
-        if let Some(payload) = compress_omega_max_chunk(raw, ultra, global_wiki) {
-            return CompressedChunk {
-                flags: FLAG_OMEGA_MAX,
-                orig_len,
-                crc,
-                payload,
-            };
-        }
-    }
-
-    // 2. Numeric / Binary patterns -> DELTA + HYBRID_FAST (or direct Order-1 rANS fallback)
-    if !is_text_like(raw) {
+    // Numeric / Binary patterns -> try DELTA before high-entropy STORE bypass
+    if !text_like {
         let delta = delta_encode(raw);
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
         if coded.len() < raw.len() {
@@ -2489,7 +2453,45 @@ fn compress_chunk(
         }
     }
 
-    // 3. Fallback -> HYBRID_FAST
+    let ent = shannon_entropy(raw);
+    if ent >= HIGH_ENTROPY_THRESHOLD {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
+    }
+
+    if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
+        let mid = (raw.len() - PROBE_SAMPLE_LEN) / 2;
+        let sample = &raw[mid..mid + PROBE_SAMPLE_LEN];
+        let coded = encode_hybrid_fast_payload(&lz.compress_lz77(sample));
+        let ratio_ok = coded.len() * 100 < sample.len() * 99;
+        drop(coded);
+        if !ratio_ok {
+            return CompressedChunk {
+                flags: FLAG_STORE,
+                orig_len,
+                crc,
+                payload: raw.to_vec(),
+            };
+        }
+    }
+
+    // 1. Structured XML / Text -> OMEGA_MAX
+    if text_like {
+        if let Some(payload) = compress_omega_max_chunk(raw, ultra, global_wiki) {
+            return CompressedChunk {
+                flags: FLAG_OMEGA_MAX,
+                orig_len,
+                crc,
+                payload,
+            };
+        }
+    }
+
+    // 2. Fallback -> HYBRID_FAST
     let coded = encode_hybrid_fast_payload(&lz.compress_lz77(raw));
     if coded.len() + 5 < raw.len() {
         let mut p = Vec::with_capacity(5 + coded.len());
