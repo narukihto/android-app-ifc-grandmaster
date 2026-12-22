@@ -8,8 +8,25 @@ const FLAG_OMEGA_MAX: u8 = 8;
 const FLAG_APOTHEOSIS: u8 = 12;
 
 fn bin_path() -> PathBuf {
+    for env_key in ["CARGO_BIN_EXE_ifc", "CARGO_BIN_EXE_ifc_grandmaster"] {
+        if let Ok(p) = std::env::var(env_key) {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return pb;
+            }
+        }
+    }
     if let Ok(p) = std::env::var("CARGO_BIN_EXE_ifc") {
         return PathBuf::from(p);
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for name in ["ifc", "ifc-grandmaster"] {
+        for profile in ["release", "debug"] {
+            let p = manifest.join("target").join(profile).join(name);
+            if p.exists() {
+                return p;
+            }
+        }
     }
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.push("target");
@@ -70,6 +87,117 @@ fn build_zlib_stream(raw: &[u8]) -> Vec<u8> {
     let adler = (s2 << 16) | s1;
     out.extend_from_slice(&adler.to_be_bytes());
     out
+}
+
+fn write_synthetic_wiki(path: &Path, target_bytes: usize, include_tables: bool, seed_offset: usize) {
+    let titles = [
+        "Computer science",
+        "Algorithm",
+        "Data compression",
+        "Burrows-Wheeler transform",
+        "Information theory",
+        "Graph theory",
+        "Distributed computing",
+        "Operating system",
+        "Compiler",
+        "Cryptography",
+        "Mathematics",
+        "Logic",
+        "History of science",
+        "Philosophy of language",
+    ];
+
+    let mut writer =
+        std::io::BufWriter::with_capacity(1024 * 1024, File::create(path).unwrap());
+    let header = b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n";
+    writer.write_all(header).unwrap();
+    let mut written = header.len();
+    let mut i = seed_offset;
+
+    while written < target_bytes {
+        let t = titles[i % titles.len()];
+        let link = titles[(i + 3) % titles.len()];
+        let year = 2001 + (i % 25);
+        let table_block = if include_tables {
+            "{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n"
+        } else {
+            ""
+        };
+        let page = format!(
+            "  <page>\n    <title>{}</title>\n    <id>{}</id>\n    <revision>\n      <id>{}</id>\n      <timestamp>{}-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''{}''' relates to [[{}]] and [[{}]].\n{{Infobox subject\n| title = Reference\n| url = https://en.wikipedia.org\n| date = 2024\n}}\n{}</text>\n    </revision>\n  </page>\n",
+            t,
+            1000 + i,
+            50000 + i,
+            year,
+            t,
+            link,
+            titles[(i + 7) % titles.len()],
+            table_block
+        );
+        let b = page.as_bytes();
+        let take = b.len().min(target_bytes - written);
+        writer.write_all(&b[..take]).unwrap();
+        written += take;
+        i += 1;
+    }
+    writer.flush().unwrap();
+}
+
+fn run_diag_case(case_name: &str, bytes_len: usize, include_tables: bool, ultra: bool) {
+    let dir = temp_work_dir(&format!("diag_{}", case_name));
+    let input = dir.join("input.xml");
+    let archive = dir.join("out.ifc");
+    let restored = dir.join("restored.xml");
+
+    write_synthetic_wiki(&input, bytes_len, include_tables, 0);
+
+    let mut c_args = vec![
+        "c",
+        input.to_str().unwrap(),
+        archive.to_str().unwrap(),
+        "--threads",
+        "2",
+    ];
+    if ultra {
+        c_args.push("--ultra");
+    }
+
+    let t0 = Instant::now();
+    let c_out = Command::new(bin_path()).args(&c_args).output().unwrap();
+    let c_sec = t0.elapsed().as_secs_f64();
+    assert!(
+        c_out.status.success(),
+        "[{case_name}] compress failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let orig_sz = fs::metadata(&input).unwrap().len();
+    let comp_sz = fs::metadata(&archive).unwrap().len();
+    let flags_preview: Vec<u8> = fs::read(&archive)
+        .unwrap()
+        .into_iter()
+        .skip(13)
+        .take(16)
+        .collect();
+
+    let t1 = Instant::now();
+    let d_out = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let d_sec = t1.elapsed().as_secs_f64();
+
+    eprintln!(
+        "[DIAG {case_name}] ultra={ultra} tables={include_tables} orig={orig_sz} comp={comp_sz} c={c_sec:.2}s d={d_sec:.2}s ok={} stderr={:?} hdr_tail={flags_preview:?}",
+        d_out.status.success(),
+        String::from_utf8_lossy(&d_out.stderr).trim()
+    );
+
+    assert!(d_out.status.success(), "[{case_name}] decompress failed");
+    let rst_sz = fs::metadata(&restored).unwrap().len();
+    assert_eq!(orig_sz, rst_sz, "[{case_name}] length mismatch");
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -378,52 +506,7 @@ fn test_enwik9_1gb_target_40_to_60_mb_and_roundtrip() {
     let restored = dir.join("enwik9.restored");
 
     let target_bytes: usize = 1_000_000_000;
-    let titles = [
-        "Computer science",
-        "Algorithm",
-        "Data compression",
-        "Burrows-Wheeler transform",
-        "Information theory",
-        "Graph theory",
-        "Distributed computing",
-        "Operating system",
-        "Compiler",
-        "Cryptography",
-        "Mathematics",
-        "Logic",
-        "History of science",
-        "Philosophy of language",
-    ];
-
-    {
-        let mut writer =
-            std::io::BufWriter::with_capacity(1024 * 1024, File::create(&input).unwrap());
-        let header = b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n";
-        writer.write_all(header).unwrap();
-        let mut written = header.len();
-        let mut i = 0usize;
-        while written < target_bytes {
-            let t = titles[i % titles.len()];
-            let link = titles[(i + 3) % titles.len()];
-            let year = 2001 + (i % 25);
-            let page = format!(
-                "  <page>\n    <title>{}</title>\n    <id>{}</id>\n    <revision>\n      <id>{}</id>\n      <timestamp>{}-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''{}''' relates to [[{}]] and [[{}]].\n{{Infobox subject\n| title = Reference\n| url = https://en.wikipedia.org\n| date = 2024\n}}\n{{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}}\n</text>\n    </revision>\n  </page>\n",
-                t,
-                1000 + i,
-                50000 + i,
-                year,
-                t,
-                link,
-                titles[(i + 7) % titles.len()]
-            );
-            let b = page.as_bytes();
-            let to_write = b.len().min(target_bytes - written);
-            writer.write_all(&b[..to_write]).unwrap();
-            written += to_write;
-            i += 1;
-        }
-        writer.flush().unwrap();
-    }
+    write_synthetic_wiki(&input, target_bytes, true, 0);
 
     let orig_len = fs::metadata(&input).unwrap().len();
     assert_eq!(orig_len, target_bytes as u64);
@@ -482,6 +565,76 @@ fn test_enwik9_1gb_target_40_to_60_mb_and_roundtrip() {
         fs::metadata(&input).unwrap().len(),
         fs::metadata(&restored).unwrap().len()
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diag_apotheosis_size_ladder() {
+    run_diag_case("1m_tables", 1_000_000, true, true);
+    run_diag_case("16m_tables", 16_000_000, true, true);
+    run_diag_case("32m_tables", 32 * 1024 * 1024, true, true);
+    run_diag_case("33m_tables", 33 * 1024 * 1024, true, true);
+    run_diag_case("64m_tables", 64 * 1024 * 1024, true, true);
+}
+
+#[test]
+fn diag_apotheosis_without_tables_at_64m() {
+    run_diag_case("64m_no_tables", 64 * 1024 * 1024, false, true);
+}
+
+#[test]
+fn diag_apotheosis_page_cut_at_32mib() {
+    let dir = temp_work_dir("diag_32mib_cut");
+    let input = dir.join("cut_32mib.xml");
+    let archive = dir.join("cut_32mib.ifc");
+    let restored = dir.join("restored.xml");
+
+    let boundary: usize = 32 * 1024 * 1024;
+    write_synthetic_wiki(&input, boundary + 64 * 1024, true, 0);
+
+    let mut bytes = fs::read(&input).unwrap();
+    if boundary + 16 < bytes.len() {
+        bytes.splice(boundary..boundary, b"<page>".iter().copied());
+    }
+    fs::write(&input, &bytes).unwrap();
+
+    let orig_sz = fs::metadata(&input).unwrap().len();
+    let t0 = Instant::now();
+    let c_out = Command::new(bin_path())
+        .args([
+            "c",
+            input.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--ultra",
+        ])
+        .output()
+        .unwrap();
+    let c_sec = t0.elapsed().as_secs_f64();
+    assert!(
+        c_out.status.success(),
+        "[32mib_cut] compress failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let t1 = Instant::now();
+    let d_out = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let d_sec = t1.elapsed().as_secs_f64();
+
+    eprintln!(
+        "[DIAG 32mib_cut] orig={orig_sz} comp={} c={c_sec:.2}s d={d_sec:.2}s ok={} stderr={:?}",
+        fs::metadata(&archive).unwrap().len(),
+        d_out.status.success(),
+        String::from_utf8_lossy(&d_out.stderr).trim()
+    );
+
+    assert!(d_out.status.success(), "[32mib_cut] decompress failed");
+    assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
 
     let _ = fs::remove_dir_all(&dir);
 }
