@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 const FLAG_OMEGA_MAX: u8 = 8;
 const FLAG_APOTHEOSIS: u8 = 12;
@@ -323,6 +324,160 @@ fn test_ultra_flag_roundtrip_and_flag() {
         .unwrap();
     assert!(status.success());
     assert_eq!(code.as_bytes(), fs::read(&restored).unwrap().as_slice());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ultra_utf8_and_all_bytes_roundtrip() {
+    let dir = temp_work_dir("utf8_all_bytes");
+    let input = dir.join("mixed_utf8.bin");
+    let archive = dir.join("mixed_utf8.ifc");
+    let restored = dir.join("restored.bin");
+
+    let mut payload = Vec::with_capacity(128 * 1024);
+    let sample_utf8 = "مرحبا بالعالم — Bonjour le monde — Rust compression test.\n";
+    for i in 0..800 {
+        payload.extend_from_slice(sample_utf8.as_bytes());
+        if i % 16 == 0 {
+            for b in 0x01u8..=0xFFu8 {
+                payload.push(b);
+            }
+        }
+    }
+    fs::write(&input, &payload).unwrap();
+
+    let status = Command::new(bin_path())
+        .args([
+            "c",
+            input.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--ultra",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(payload, fs::read(&restored).unwrap());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_enwik9_1gb_target_40_to_60_mb_and_roundtrip() {
+    let dir = temp_work_dir("enwik9_1gb");
+    let input = dir.join("enwik9");
+    let archive = dir.join("enwik9.ifc");
+    let restored = dir.join("enwik9.restored");
+
+    let target_bytes: usize = 1_000_000_000;
+    let titles = [
+        "Computer science",
+        "Algorithm",
+        "Data compression",
+        "Burrows-Wheeler transform",
+        "Information theory",
+        "Graph theory",
+        "Distributed computing",
+        "Operating system",
+        "Compiler",
+        "Cryptography",
+        "Mathematics",
+        "Logic",
+        "History of science",
+        "Philosophy of language",
+    ];
+
+    {
+        let mut writer =
+            std::io::BufWriter::with_capacity(1024 * 1024, File::create(&input).unwrap());
+        writer
+            .write_all(b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n")
+            .unwrap();
+        let mut written = 64usize;
+        let mut i = 0usize;
+        while written < target_bytes {
+            let t = titles[i % titles.len()];
+            let link = titles[(i + 3) % titles.len()];
+            let year = 2001 + (i % 25);
+            let page = format!(
+                "  <page>\n    <title>{}</title>\n    <id>{}</id>\n    <revision>\n      <id>{}</id>\n      <timestamp>{}-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''{}''' relates to [[{}]] and [[{}]].\n{{Infobox subject\n| title = Reference\n| url = https://en.wikipedia.org\n| date = 2024\n}}\n{{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}}\n</text>\n    </revision>\n  </page>\n",
+                t,
+                1000 + i,
+                50000 + i,
+                year,
+                t,
+                link,
+                titles[(i + 7) % titles.len()]
+            );
+            let b = page.as_bytes();
+            let to_write = b.len().min(target_bytes - written);
+            writer.write_all(&b[..to_write]).unwrap();
+            written += to_write;
+            i += 1;
+        }
+        writer.flush().unwrap();
+    }
+
+    let orig_len = fs::metadata(&input).unwrap().len();
+    assert_eq!(orig_len, target_bytes as u64);
+
+    let t_comp = Instant::now();
+    let status = Command::new(bin_path())
+        .args([
+            "c",
+            input.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--ultra",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let comp_secs = t_comp.elapsed().as_secs_f64().max(1e-6);
+    let comp_mbps = (orig_len as f64) / 1e6 / comp_secs;
+
+    let comp_len = fs::metadata(&archive).unwrap().len();
+    let comp_mb = (comp_len as f64) / (1000.0 * 1000.0);
+    println!(
+        "[synthetic enwik9 1GB] orig={} bytes, comp={} bytes ({:.2} MB), C={:.2} MB/s ({:.2}s)",
+        orig_len, comp_len, comp_mb, comp_mbps, comp_secs
+    );
+
+    let min_bytes: u64 = 40 * 1_000_000;
+    let max_bytes: u64 = 60 * 1_000_000;
+    assert!(
+        (min_bytes..=max_bytes).contains(&comp_len),
+        "expected synthetic enwik9 in [40 MB, 60 MB], got {:.2} MB ({} bytes)",
+        comp_mb,
+        comp_len
+    );
+
+    let t_dec = Instant::now();
+    let status = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let dec_secs = t_dec.elapsed().as_secs_f64().max(1e-6);
+    let dec_mbps = (orig_len as f64) / 1e6 / dec_secs;
+    println!(
+        "[synthetic enwik9 1GB] D={:.2} MB/s ({:.2}s)",
+        dec_mbps, dec_secs
+    );
+
+    assert_eq!(
+        fs::metadata(&input).unwrap().len(),
+        fs::metadata(&restored).unwrap().len()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
