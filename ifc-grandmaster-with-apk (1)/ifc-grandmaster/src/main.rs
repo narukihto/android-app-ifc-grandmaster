@@ -51,6 +51,7 @@ const APOTHEOSIS_BIT: u8 = 0x20;
 const CHUNK_SIZE_STD: usize = 32 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
 const BWT_BLOCK_SIZE_STD: usize = 32 * 1024 * 1024;
+#[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_SAIS_WORKERS: usize = 2;
 const IO_BUF_SIZE: usize = 256 * 1024;
@@ -66,7 +67,7 @@ const APOTHEOSIS_MAX_WORDS: usize = 65_536;
 const GLOBAL_WIKI_MAX_TITLES: usize = 32_768;
 const GLOBAL_WIKI_SCAN_BUF: usize = 1024 * 1024;
 
-// Apotheosis Structural Folding Opcodes (0x01..=0x15, escaped via 0x1B)
+// Apotheosis Structural Folding Opcodes (0x01..=0x16, escaped via 0x1B)
 const OP_PAGE_OPEN: u8 = 0x01;
 const OP_PAGE_CLOSE: u8 = 0x02;
 const OP_REV_OPEN: u8 = 0x03;
@@ -112,9 +113,12 @@ const VQ_TIER2_BASE: u8 = 0xE0;
 const VQ_TIER2_PREFIXES: usize = 30;
 const VQ_TIER2_COUNT: usize = VQ_TIER2_PREFIXES * 256;
 const VQ_TIER3_BASE: u8 = 0xFE;
+#[allow(dead_code)]
 const VQ_MAX_TOKENS: usize = 16_384;
 const VQ_ESC_BYTE: u8 = 0xFF;
+#[allow(dead_code)]
 const VQ_MIN_LEN: usize = 3;
+#[allow(dead_code)]
 const VQ_MAX_LEN: usize = 24;
 
 // Legacy WRT / Dict Constants (Flags 5..=7)
@@ -145,9 +149,9 @@ const OMEGA_SUBBLOCK: usize = 16_384;
 const OMEGA_TABLES: usize = 6;
 
 // RangeCoder64 + Fenwick258 Constants (FLAG_APOTHEOSIS)
-const RC_ALPHA: usize = 258; // 0..=255 bytes, 256 = EOF/escape, 257 = reserved
+const RC_ALPHA: usize = 258;
 const RC_SCALE_BITS: u32 = 14;
-const RC_SCALE: u32 = 1u32 << RC_SCALE_BITS; // 16384
+const RC_SCALE: u32 = 1u32 << RC_SCALE_BITS;
 const RC_TOP: u64 = 1u64 << 56;
 const RC_BOTTOM: u64 = 1u64 << 48;
 
@@ -364,6 +368,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[allow(dead_code)]
 #[inline]
 fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut h = 0x811C_9DC5u32;
@@ -458,7 +463,6 @@ impl ApotheosisHeader {
     fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256 * 1024);
         out.extend_from_slice(b"APTH");
-        // Front-coded prefix-compressed title index
         push_varint(&mut out, self.id_to_title.len() as u64);
         let mut prev: &[u8] = &[];
         for t in self.id_to_title.iter() {
@@ -473,7 +477,6 @@ impl ApotheosisHeader {
             out.extend_from_slice(suffix);
             prev = t.as_slice();
         }
-        // Morphological VQ-WRT vocabulary
         push_varint(&mut out, self.morph_vocab.len() as u64);
         for w in self.morph_vocab.iter() {
             push_varint(&mut out, w.len() as u64);
@@ -601,7 +604,6 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
             }
         }
 
-        // Extract morphological tokens for SimHash co-occurrence clustering
         let mut i = 0usize;
         let mut parts: Vec<&[u8]> = Vec::with_capacity(3);
         while i < carry.len() {
@@ -644,7 +646,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
     ranked_titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked_titles.truncate(APOTHEOSIS_MAX_TITLES);
     let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
-    titles.sort_unstable(); // Required for Front-Coded Prefix Compression
+    titles.sort_unstable();
 
     let mut ranked_words: Vec<(u64, u32, Vec<u8>)> = word_freq
         .into_iter()
@@ -664,11 +666,13 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
 
 // Legacy GlobalWikiIndex wrapper (kept for Flag 8 compatibility)
 #[derive(Clone)]
+#[allow(dead_code)]
 struct GlobalWikiIndex {
     title_to_id: Arc<HashMap<Vec<u8>, u32>>,
     id_to_title: Arc<Vec<Vec<u8>>>,
 }
 
+#[allow(dead_code)]
 impl GlobalWikiIndex {
     fn from_titles(titles: Vec<Vec<u8>>) -> Self {
         let mut map = HashMap::with_capacity(titles.len().min(GLOBAL_WIKI_MAX_TITLES) * 2);
@@ -887,7 +891,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
     let mut pos = 0usize;
 
     while pos < input.len() {
-        // 1. XML structural tags
         let mut tag_hit = None;
         for &(tag, op) in FOLD_TAGS {
             if input[pos..].starts_with(tag) {
@@ -919,7 +922,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             continue;
         }
 
-        // 2. Columnar Wiki-Table Transpose ({| ... |})
         if input[pos..].starts_with(b"{|\n") {
             if let Some(end_tbl) = find_subslice(input, b"\n|}", pos + 3) {
                 let tbl_body = &input[pos + 3..end_tbl];
@@ -949,7 +951,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             }
         }
 
-        // 3. Cross-file [[Target]] article link folding
         if let Some(hdr) = header {
             if input[pos..].starts_with(b"[[") {
                 if let Some(end_link) = find_subslice(input, b"]]", pos + 2) {
@@ -967,7 +968,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             }
         }
 
-        // 4. Repetitive Wiki template fields
         let mut tpl_hit = None;
         for (idx, &tpl) in TEMPLATE_FIELDS.iter().enumerate() {
             if input[pos..].starts_with(tpl) {
@@ -983,7 +983,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             continue;
         }
 
-        // 5. 4-digit years (1800..=2055)
         if pos + 4 <= input.len()
             && input[pos..pos + 4].iter().all(|b| b.is_ascii_digit())
             && (pos == 0 || !input[pos - 1].is_ascii_alphanumeric())
@@ -1002,7 +1001,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             }
         }
 
-        // 6. Collision-free opcode escaping
         let b = input[pos];
         if b == ESCAPE_BYTE || is_reserved_opcode(b) {
             out.push(ESCAPE_BYTE);
@@ -1120,7 +1118,6 @@ fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Res
                 out.extend_from_slice(b"\n|}");
             }
             _ => {
-                // Escaped literal byte (including 0x1B itself)
                 out.push(op);
             }
         }
@@ -1134,7 +1131,7 @@ fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Res
 // ============================================================================
 
 struct WordTrigramGate {
-    table: Vec<(u16, u16)>, // 65,536 entries = 512 KB
+    table: Vec<(u16, u16)>,
     w_prev2: u16,
     w_prev1: u16,
 }
@@ -1619,10 +1616,11 @@ impl Fenwick258 {
         sum
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn find_by_cum(&self, cum: u32) -> (usize, u32, u32) {
         let mut idx = 0usize;
-        let mut bit_mask = 1usize << 8; // >= 258
+        let mut bit_mask = 1usize << 8;
         let mut acc = 0u32;
         while bit_mask > 0 {
             let next = idx + bit_mask;
@@ -1644,10 +1642,10 @@ impl Fenwick258 {
 }
 
 struct ContextMixer4Head {
-    order1: Vec<Fenwick258>,   // 256 heads
-    order2: Vec<Fenwick258>,   // 16,384 heads
-    order6: Vec<Fenwick258>,   // 32,768 sparse heads
-    skip512: Vec<Fenwick258>,  // 256 skip-512 heads
+    order1: Vec<Fenwick258>,
+    order2: Vec<Fenwick258>,
+    order6: Vec<Fenwick258>,
+    skip512: Vec<Fenwick258>,
     weights: [i8; 4],
     history: [u8; 520],
     hist_pos: usize,
@@ -1726,7 +1724,6 @@ impl ContextMixer4Head {
             acc_freqs += f;
         }
 
-        // Normalize to exact RC_SCALE
         let mut scaled = [1u32; RC_ALPHA];
         let mut sum = 0u32;
         let avail = (RC_SCALE - (RC_ALPHA as u32)) as u64;
@@ -1810,20 +1807,17 @@ impl RangeEncoder64 {
     fn new() -> Self {
         Self {
             low: 0,
-            range: u64::MAX,
+            range: u64::MAX - 1,
             out: Vec::new(),
         }
     }
 
     #[inline]
     fn encode(&mut self, cum: u32, freq: u32) {
-        self.range /= RC_SCALE as u64;
-        self.low = self.low.wrapping_add((cum as u64) * self.range);
-        self.range *= freq as u64;
-        while ((self.low ^ (self.low.wrapping_add(self.range))) < RC_TOP) || self.range < RC_BOTTOM {
-            if self.range < RC_BOTTOM {
-                self.range = (self.low.wrapping_neg()) & (RC_BOTTOM - 1);
-            }
+        let step = self.range / (RC_SCALE as u64);
+        self.low = self.low.wrapping_add(step * (cum as u64));
+        self.range = (step * (freq as u64)).max(1);
+        while self.range < RC_BOTTOM {
             self.out.push((self.low >> 56) as u8);
             self.low <<= 8;
             self.range <<= 8;
@@ -1858,7 +1852,7 @@ impl<'a> RangeDecoder64<'a> {
         }
         Ok(Self {
             low: 0,
-            range: u64::MAX,
+            range: u64::MAX - 1,
             code,
             buf,
             pos: 8,
@@ -1867,9 +1861,9 @@ impl<'a> RangeDecoder64<'a> {
 
     #[inline]
     fn decode_sym(&mut self, freqs: &[u32; RC_ALPHA], cdf: &[u32; RC_ALPHA + 1]) -> (usize, u32, u32) {
-        self.range /= RC_SCALE as u64;
+        let step = (self.range / (RC_SCALE as u64)).max(1);
         let offset = self.code.wrapping_sub(self.low);
-        let cum = ((offset / self.range.max(1)) as u32).min(RC_SCALE - 1);
+        let cum = ((offset / step) as u32).min(RC_SCALE - 1);
         let mut lo = 0usize;
         let mut hi = RC_ALPHA;
         while lo + 1 < hi {
@@ -1885,12 +1879,10 @@ impl<'a> RangeDecoder64<'a> {
 
     #[inline]
     fn update_range(&mut self, cum: u32, freq: u32) {
-        self.low = self.low.wrapping_add((cum as u64) * self.range);
-        self.range *= freq as u64;
-        while ((self.low ^ (self.low.wrapping_add(self.range))) < RC_TOP) || self.range < RC_BOTTOM {
-            if self.range < RC_BOTTOM {
-                self.range = (self.low.wrapping_neg()) & (RC_BOTTOM - 1);
-            }
+        let step = (self.range / (RC_SCALE as u64)).max(1);
+        self.low = self.low.wrapping_add(step * (cum as u64));
+        self.range = (step * (freq as u64)).max(1);
+        while self.range < RC_BOTTOM {
             let next_b = if self.pos < self.buf.len() {
                 let v = self.buf[self.pos];
                 self.pos += 1;
@@ -1916,7 +1908,7 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
         mixer.update(sym);
     }
     let (freqs, cdf) = mixer.build_cdf_and_freqs();
-    enc.encode(cdf[256], freqs[256]); // EOF symbol
+    enc.encode(cdf[256], freqs[256]);
     enc.finish()
 }
 
@@ -1925,15 +1917,23 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     mixer.reset();
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
+    let mut hit_eof = false;
     for _ in 0..expected_len {
         let (freqs, cdf) = mixer.build_cdf_and_freqs();
         let (sym, cum, freq) = dec.decode_sym(&freqs, &cdf);
         dec.update_range(cum, freq);
         if sym == 256 {
+            hit_eof = true;
             break;
         }
         out.push((sym & 0xFF) as u8);
         mixer.update(sym);
+    }
+    if !hit_eof && out.len() < expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated APOTHEOSIS range stream",
+        ));
     }
     Ok(out)
 }
@@ -1949,6 +1949,7 @@ fn compress_apotheosis_chunk(
     let gated = apply_trigram_gate(&folded, header);
     drop(folded);
 
+    let gated_len = gated.len() as u32;
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
         bwt_encode(&gated)
@@ -1957,16 +1958,20 @@ fn compress_apotheosis_chunk(
 
     let rle = mtf_rle0_encode(&bwt_col);
     drop(bwt_col);
-    let rle_bytes: Vec<u8> = rle.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut rle_bytes = Vec::with_capacity(rle.len() * 2);
+    for s in &rle {
+        rle_bytes.extend_from_slice(&s.to_le_bytes());
+    }
     drop(rle);
 
+    let rle_byte_len = rle_bytes.len() as u32;
     let coded = apotheosis_range_encode_bwt(&rle_bytes);
     drop(rle_bytes);
 
-    let mut out = Vec::with_capacity(64 + coded.len());
-    let has_perm = perm.is_some();
-    out.push(if has_perm { 1u8 } else { 0u8 });
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
+    let mut out = Vec::with_capacity(17 + perm_bytes + coded.len());
+    out.push(if perm.is_some() { 1u8 } else { 0u8 });
+    out.extend_from_slice(&gated_len.to_le_bytes());
     out.extend_from_slice(&primary_idx.to_le_bytes());
 
     if let Some(p) = perm {
@@ -1975,6 +1980,7 @@ fn compress_apotheosis_chunk(
             out.extend_from_slice(&idx.to_le_bytes());
         }
     }
+    out.extend_from_slice(&rle_byte_len.to_le_bytes());
     out.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     out.extend_from_slice(&coded);
     (out.len() < raw.len()).then_some(out)
@@ -1985,11 +1991,14 @@ fn decompress_apotheosis_chunk(
     orig_len: usize,
     header: Option<&ApotheosisHeader>,
 ) -> io::Result<Vec<u8>> {
-    if payload.len() < 13 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short APOTHEOSIS hdr"));
+    if payload.len() < 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short APOTHEOSIS hdr",
+        ));
     }
     let has_perm = payload[0] != 0;
-    let _raw_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let gated_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let mut off = 9usize;
 
@@ -2017,26 +2026,53 @@ fn decompress_apotheosis_chunk(
         None
     };
 
-    if off + 4 > payload.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short coded len"));
+    if off + 8 > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short APOTHEOSIS lengths",
+        ));
     }
-    let coded_len = u32::from_le_bytes([
+    let rle_byte_len = u32::from_le_bytes([
         payload[off],
         payload[off + 1],
         payload[off + 2],
         payload[off + 3],
     ]) as usize;
-    off += 4;
+    let coded_len = u32::from_le_bytes([
+        payload[off + 4],
+        payload[off + 5],
+        payload[off + 6],
+        payload[off + 7],
+    ]) as usize;
+    off += 8;
+
     if off + coded_len > payload.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated APOTHEOSIS payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated APOTHEOSIS payload",
+        ));
+    }
+    if (rle_byte_len & 1) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Odd RLE byte length",
+        ));
     }
 
-    let rle_bytes = apotheosis_range_decode_bwt(&payload[off..off + coded_len], orig_len * 2)?;
+    let mut rle_bytes = apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
+    if rle_bytes.len() < rle_byte_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated decoded RLE stream",
+        ));
+    }
+    rle_bytes.truncate(rle_byte_len);
+
     let rle: Vec<u16> = rle_bytes
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    let bwt_col = mtf_rle0_decode(&rle, orig_len.min(rle.len().max(1)))?;
+    let bwt_col = mtf_rle0_decode(&rle, gated_len)?;
     let gated = bwt_decode(&bwt_col, primary_idx)?;
     let folded = revert_trigram_gate(&gated, header)?;
     let reordered = apotheosis_unfold(&folded, header)?;
@@ -2045,6 +2081,12 @@ fn decompress_apotheosis_chunk(
     } else {
         reordered
     };
+    if restored.len() != orig_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "APOTHEOSIS length mismatch",
+        ));
+    }
     Ok(restored)
 }
 
@@ -2214,7 +2256,14 @@ fn decompress_omega_max_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Short OMEGA hdr"));
     }
     let stage1_tag = payload[0];
-    let stage1_data = decode_bwt_mtf_rle0_rans(&payload[5..])?;
+    let encoded_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    if 5 + encoded_len > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated OMEGA payload",
+        ));
+    }
+    let stage1_data = decode_bwt_mtf_rle0_rans(&payload[5..5 + encoded_len])?;
     match stage1_tag {
         0 => Ok(stage1_data),
         1 => vq_wrt_decode(&stage1_data, orig_len),
