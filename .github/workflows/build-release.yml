@@ -13,24 +13,8 @@ env:
   PROJECT_DIR: "ifc-grandmaster-with-apk (1)/ifc-grandmaster"
 
 jobs:
-#  test:
-#    name: Run Verification Suite
-#    runs-on: ubuntu-latest
-#    defaults:
-#      run:
-#        working-directory: ${{ env.PROJECT_DIR }}
-#    steps:
-#      - name: Checkout repository
-#        uses: actions/checkout@v4
-#
-#      - name: Install Rust stable toolchain
-#        uses: dtolnay/rust-toolchain@stable
-#
-#      - name: Run cargo test --release
-#        run: cargo test --release -- --nocapture
-
   benchmark-enwik9:
-    name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra 4 Threads)
+    name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,6 +22,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Add 10GB Swap Space to prevent OOM (Exit 137)
+        run: |
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,14 +42,13 @@ jobs:
           mkdir -p /tmp/hutter
           URL=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
           curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" "$URL" -o /tmp/hutter/enwik9.zip
-          ls -lh /tmp/hutter/enwik9.zip
           unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
           ls -lh /tmp/hutter/enwik9
 
-      - name: Run IFC Grandmaster (--ultra --threads 4) on enwik9
+      - name: Run IFC Grandmaster (--ultra --threads 2) on enwik9
         run: |
           START_TIME=$(date +%s)
-          ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 4 --ultra
+          ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 2 --ultra
           END_TIME=$(date +%s)
           COMP_BYTES=$(stat -c%s /tmp/hutter/enwik9.ifc)
           BIN_BYTES=$(stat -c%s ./target/release/ifc)
@@ -74,72 +65,3 @@ jobs:
         run: |
           ./target/release/ifc d /tmp/hutter/enwik9.ifc /tmp/hutter/enwik9.restored
           cmp -s /tmp/hutter/enwik9 /tmp/hutter/enwik9.restored && echo "VERIFIED 100% LOSSLESS MATCH!"
-
-#  build-apk:
-#    name: Build Signed ARM64 Android APK
-#    runs-on: ubuntu-latest
-#    defaults:
-#      run:
-#        working-directory: ${{ env.PROJECT_DIR }}
-#    steps:
-#      - name: Checkout repository
-#        uses: actions/checkout@v4
-#
-#      - name: Install Rust stable toolchain (aarch64 musl)
-#        uses: dtolnay/rust-toolchain@stable
-#        with:
-#          targets: aarch64-unknown-linux-musl
-#
-#      - name: Install cross and musl tools
-#        run: |
-#          sudo apt-get update
-#          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
-#          cargo install cross --locked
-#
-#      - name: Compile ARM64 Rust engine (libifc.so)
-#        run: |
-#          cross build --release --target aarch64-unknown-linux-musl
-#          mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
-#          cp target/aarch64-unknown-linux-musl/release/ifc android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
-#          chmod +x android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
-#          ls -lh android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
-#
-#      - name: Set up Java 17
-#        uses: actions/setup-java@v4
-#        with:
-#          distribution: temurin
-#          java-version: "17"
-#
-#      - name: Set up Gradle 8.7
-#        uses: gradle/actions/setup-gradle@v4
-#        with:
-#          gradle-version: "8.7"
-#
-#      - name: Set up Android SDK
-#        uses: android-actions/setup-android@v3
-#
-#      - name: Build Android APK
-#        working-directory: ${{ env.PROJECT_DIR }}/android-app
-#        run: gradle assembleRelease --no-daemon
-#
-#      - name: Stage APK artifact
-#        run: |
-#          mkdir -p dist
-#          cp android-app/app/build/outputs/apk/release/app-release.apk dist/ifc-grandmaster-arm64.apk
-#          ls -lh dist/ifc-grandmaster-arm64.apk
-#
-#      - name: Upload APK artifact
-#        uses: actions/upload-artifact@v4
-#        with:
-#          name: ifc-grandmaster-arm64-apk
-#          path: ${{ env.PROJECT_DIR }}/dist/ifc-grandmaster-arm64.apk
-#          retention-days: 90
-#
-#      - name: Publish APK Release on GitHub
-#        uses: softprops/action-gh-release@v2
-#        with:
-#          tag_name: v1.0.0-apk-${{ github.run_number }}
-#          name: IFC Grandmaster Android APK v1.0.0 (build #${{ github.run_number }})
-#          generate_release_notes: true
-#          make_latest: "true"
-#          files: ${{ env.PROJECT_DIR }}/dist/ifc-grandmaster-arm64.apk
