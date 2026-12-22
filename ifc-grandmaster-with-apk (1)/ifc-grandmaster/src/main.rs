@@ -61,11 +61,17 @@ const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
-// Apotheosis Index Limits
-const APOTHEOSIS_MAX_TITLES: usize = 524_288;
-const APOTHEOSIS_MAX_WORDS: usize = 65_536;
+// Apotheosis Index Limits (RAM-bounded for Android)
+const APOTHEOSIS_MAX_TITLES: usize = 65_536;
+const APOTHEOSIS_MAX_WORDS: usize = 16_384;
 const GLOBAL_WIKI_MAX_TITLES: usize = 32_768;
 const GLOBAL_WIKI_SCAN_BUF: usize = 1024 * 1024;
+
+// Context Mixer Bounded Slot Counts
+const MIXER_O1_SLOTS: usize = 256;
+const MIXER_O2_SLOTS: usize = 4_096;
+const MIXER_O6_SLOTS: usize = 8_192;
+const MIXER_SKIP512_SLOTS: usize = 256;
 
 // Apotheosis Structural Folding Opcodes (0x01..=0x16, escaped via 0x1B)
 const OP_PAGE_OPEN: u8 = 0x01;
@@ -376,7 +382,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// STRICT MOBILE RAM SEMAPHORE (MAX 2 CONCURRENT SA-IS / CHUNK WORKERS)
+// STRICT MOBILE RAM SEMAPHORE (MAX 2 CONCURRENT SA-IS / MIXER WORKERS)
 // ============================================================================
 
 struct SaisSemaphore {
@@ -417,7 +423,7 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// STAGE 1: APOTHEOSIS HEADER (524K FRONT-CODED TITLES + 65K MORPH VQ-WRT)
+// STAGE 1: APOTHEOSIS HEADER (64K FRONT-CODED TITLES + 16K MORPH VQ-WRT)
 // ============================================================================
 
 #[derive(Clone)]
@@ -559,9 +565,9 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
     }
 
     let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
-    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
-    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
-    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(65_536);
+    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_TITLES);
+    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
+    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
 
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
     let mut carry: Vec<u8> = Vec::with_capacity(16_384);
@@ -1634,10 +1640,10 @@ struct ContextMixer4Head {
 impl ContextMixer4Head {
     fn new() -> Self {
         Self {
-            order1: (0..256).map(|_| Fenwick258::new()).collect(),
-            order2: (0..16_384).map(|_| Fenwick258::new()).collect(),
-            order6: (0..32_768).map(|_| Fenwick258::new()).collect(),
-            skip512: (0..256).map(|_| Fenwick258::new()).collect(),
+            order1: (0..MIXER_O1_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order2: (0..MIXER_O2_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order6: (0..MIXER_O6_SLOTS).map(|_| Fenwick258::new()).collect(),
+            skip512: (0..MIXER_SKIP512_SLOTS).map(|_| Fenwick258::new()).collect(),
             mixed_fw: Fenwick258::new(),
             scaled_buf: [1u32; RC_ALPHA],
             weights: [32, 32, 32, 32],
@@ -1675,15 +1681,15 @@ impl ContextMixer4Head {
     fn ctx_indices(&self) -> (usize, usize, usize, usize) {
         let b1 = self.prev_byte(1) as usize;
         let b2 = self.prev_byte(2) as usize;
-        let o1 = b1;
-        let o2 = ((b2 << 8) | b1) & 0x3FFF;
+        let o1 = b1 % MIXER_O1_SLOTS;
+        let o2 = ((b2 << 8) | b1) & (MIXER_O2_SLOTS - 1);
         let mut h6 = 0x811C_9DC5u32;
         for k in 1..=6 {
             h6 ^= self.prev_byte(k) as u32;
             h6 = h6.wrapping_mul(0x0100_0193);
         }
-        let o6 = (h6 as usize) & 0x7FFF;
-        let s512 = self.prev_byte(512) as usize;
+        let o6 = (h6 as usize) & (MIXER_O6_SLOTS - 1);
+        let s512 = (self.prev_byte(512) as usize) % MIXER_SKIP512_SLOTS;
         (o1, o2, o6, s512)
     }
 
@@ -1877,7 +1883,6 @@ impl<'a> RangeDecoder64<'a> {
 
 fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
     let mut mixer = ContextMixer4Head::new();
-    mixer.reset();
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
         mixer.prepare_mixed_fenwick();
@@ -1887,12 +1892,12 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
     }
     mixer.prepare_mixed_fenwick();
     enc.encode(mixer.mixed_fw.prefix_sum(256), mixer.mixed_fw.freqs[256]);
+    drop(mixer);
     enc.finish()
 }
 
 fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     let mut mixer = ContextMixer4Head::new();
-    mixer.reset();
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
     let mut hit_eof = false;
@@ -1907,6 +1912,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
         out.push((sym & 0xFF) as u8);
         mixer.update(sym);
     }
+    drop(mixer);
     if hit_eof || out.len() < expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3094,10 +3100,10 @@ fn compress_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     sais_sem: &SaisSemaphore,
 ) -> CompressedChunk {
-    let _permit = sais_sem.acquire();
-
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
+
+    // Fix 1: Fast bypass BEFORE acquiring SaisSemaphore so MP4/ZIP/archives run at full I/O speed
     if raw.len() < 32 {
         return CompressedChunk {
             flags: FLAG_STORE,
@@ -3106,6 +3112,17 @@ fn compress_chunk(
             payload: raw.to_vec(),
         };
     }
+    let ent = shannon_entropy(raw);
+    if ent >= HIGH_ENTROPY_THRESHOLD {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
+    }
+
+    let _permit = sais_sem.acquire();
 
     if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&unwrapped));
@@ -3154,16 +3171,6 @@ fn compress_chunk(
                 payload: p,
             };
         }
-    }
-
-    let ent = shannon_entropy(raw);
-    if ent >= HIGH_ENTROPY_THRESHOLD {
-        return CompressedChunk {
-            flags: FLAG_STORE,
-            orig_len,
-            crc,
-            payload: raw.to_vec(),
-        };
     }
 
     if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
