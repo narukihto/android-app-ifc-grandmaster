@@ -154,8 +154,6 @@ const RC_SCALE_BITS: u32 = 14;
 const RC_SCALE: u32 = 1u32 << RC_SCALE_BITS;
 const RC_BOTTOM: u64 = 1u64 << 48;
 
-const NUM_ORDERS: usize = 12;
-
 const TEXT_TOKENS: &[&[u8]] = &[
     b"function ", b"https://", b"http://", b"return ", b"struct ", b"string",
     b"class=", b"style=", b"xmlns=", b"false", b"const ", b"pub fn ",
@@ -244,9 +242,10 @@ fn is_text_like(data: &[u8]) -> bool {
     (printable as f64) / (sample_len as f64) >= 0.85 && markup >= 8
 }
 
+// Strict collision-free escaping for reserved opcodes AND 0x80..=0xFF
 #[inline]
 fn is_reserved_opcode(b: u8) -> bool {
-    (0x01..=0x1B).contains(&b) && !matches!(b, b'\t' | b'\n' | b'\r')
+    ((0x01..=0x1B).contains(&b) && !matches!(b, b'\t' | b'\n' | b'\r')) || b >= 0x80
 }
 
 fn push_varint(out: &mut Vec<u8>, mut val: u64) {
@@ -363,17 +362,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01B3);
-    }
-    h
-}
-
-#[allow(dead_code)]
-#[inline]
-fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut h = 0x811C_9DC5u32;
-    for &b in bytes {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
     }
     h
 }
@@ -663,7 +651,6 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
     Ok(Some(ApotheosisHeader::build(titles, morph_vocab)))
 }
 
-// Legacy GlobalWikiIndex wrapper (kept for Flag 8 compatibility)
 #[derive(Clone)]
 #[allow(dead_code)]
 struct GlobalWikiIndex {
@@ -1593,6 +1580,22 @@ impl Fenwick258 {
         fw
     }
 
+    fn from_scaled(scaled: &[u32; RC_ALPHA]) -> Self {
+        let mut fw = Self {
+            tree: [0; RC_ALPHA + 1],
+            freqs: *scaled,
+            total: RC_SCALE,
+        };
+        for s in 0..RC_ALPHA {
+            let mut i = s + 1;
+            while i <= RC_ALPHA {
+                fw.tree[i] = fw.tree[i].saturating_add(scaled[s]);
+                i += i & (!i + 1);
+            }
+        }
+        fw
+    }
+
     #[inline]
     fn add(&mut self, sym: usize, delta: u32) {
         self.freqs[sym] = self.freqs[sym].saturating_add(delta);
@@ -1615,7 +1618,6 @@ impl Fenwick258 {
         sum
     }
 
-    #[allow(dead_code)]
     #[inline]
     fn find_by_cum(&self, cum: u32) -> (usize, u32, u32) {
         let mut idx = 0usize;
@@ -1702,7 +1704,7 @@ impl ContextMixer4Head {
         (o1, o2, o6, s512)
     }
 
-    fn build_cdf_and_freqs(&self) -> ([u32; RC_ALPHA], [u32; RC_ALPHA + 1]) {
+    fn build_mixed_fenwick(&self) -> Fenwick258 {
         let (o1, o2, o6, s512) = self.ctx_indices();
         let w0 = (self.weights[0] as i64).max(1);
         let w1 = (self.weights[1] as i64).max(1);
@@ -1747,14 +1749,7 @@ impl ContextMixer4Head {
             idx += 1;
         }
 
-        let mut cdf = [0u32; RC_ALPHA + 1];
-        let mut running = 0u32;
-        for s in 0..RC_ALPHA {
-            cdf[s] = running;
-            running += scaled[s];
-        }
-        cdf[RC_ALPHA] = running;
-        (scaled, cdf)
+        Fenwick258::from_scaled(&scaled)
     }
 
     fn update(&mut self, sym: usize) {
@@ -1772,7 +1767,6 @@ impl ContextMixer4Head {
             self.weights[h] = next;
         }
 
-        let _ = self.order1[o1].prefix_sum(sym);
         self.order1[o1].add(sym, 8);
         self.order2[o2].add(sym, 8);
         self.order6[o6].add(sym, 8);
@@ -1817,7 +1811,6 @@ impl RangeEncoder64 {
         let step = self.range / (RC_SCALE as u64);
         let new_low = self.low.wrapping_add(step * (cum as u64));
         if new_low < self.low {
-            // Propagate carry into previously emitted bytes
             let mut i = self.out.len();
             while i > 0 {
                 i -= 1;
@@ -1873,21 +1866,11 @@ impl<'a> RangeDecoder64<'a> {
     }
 
     #[inline]
-    fn decode_sym(&mut self, freqs: &[u32; RC_ALPHA], cdf: &[u32; RC_ALPHA + 1]) -> (usize, u32, u32) {
+    fn decode_sym_fenwick(&mut self, fw: &Fenwick258) -> (usize, u32, u32) {
         let step = (self.range / (RC_SCALE as u64)).max(1);
         let offset = self.code.wrapping_sub(self.low);
         let cum = ((offset / step) as u32).min(RC_SCALE - 1);
-        let mut lo = 0usize;
-        let mut hi = RC_ALPHA;
-        while lo + 1 < hi {
-            let mid = (lo + hi) >> 1;
-            if cdf[mid] <= cum {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo, cdf[lo], freqs[lo])
+        fw.find_by_cum(cum)
     }
 
     #[inline]
@@ -1915,13 +1898,13 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
     mixer.reset();
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
-        let (freqs, cdf) = mixer.build_cdf_and_freqs();
+        let fw = mixer.build_mixed_fenwick();
         let sym = b as usize;
-        enc.encode(cdf[sym], freqs[sym]);
+        enc.encode(fw.prefix_sum(sym), fw.freqs[sym]);
         mixer.update(sym);
     }
-    let (freqs, cdf) = mixer.build_cdf_and_freqs();
-    enc.encode(cdf[256], freqs[256]);
+    let fw = mixer.build_mixed_fenwick();
+    enc.encode(fw.prefix_sum(256), fw.freqs[256]);
     enc.finish()
 }
 
@@ -1932,8 +1915,8 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     let mut out = Vec::with_capacity(expected_len);
     let mut hit_eof = false;
     for _ in 0..expected_len {
-        let (freqs, cdf) = mixer.build_cdf_and_freqs();
-        let (sym, cum, freq) = dec.decode_sym(&freqs, &cdf);
+        let fw = mixer.build_mixed_fenwick();
+        let (sym, cum, freq) = dec.decode_sym_fenwick(&fw);
         dec.update_range(cum, freq);
         if sym == 256 {
             hit_eof = true;
@@ -3124,29 +3107,6 @@ fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HF len"))
 }
 
-struct ContextModel;
-impl ContextModel {
-    fn new(_ultra: bool) -> Self {
-        Self
-    }
-}
-struct MatchModel;
-impl MatchModel {
-    fn new(_ultra: bool) -> Self {
-        Self
-    }
-}
-#[allow(dead_code)]
-const _LEGACY_ORDERS: usize = NUM_ORDERS;
-fn entropy_decode_bytes(
-    _p: &[u8],
-    _n: usize,
-    _m: &mut ContextModel,
-    _mm: &mut MatchModel,
-) -> Vec<u8> {
-    Vec::new()
-}
-
 // ============================================================================
 // CHUNK COMPRESSOR & DECOMPRESSOR (FLAG_APOTHEOSIS = 12 + LEGACY 0..=11)
 // ============================================================================
@@ -3302,8 +3262,6 @@ fn decompress_chunk(
     orig_len: usize,
     expected_crc: u32,
     payload: &[u8],
-    model: &mut ContextModel,
-    matcher: &mut MatchModel,
     apotheosis_hdr: Option<&ApotheosisHeader>,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
@@ -3372,35 +3330,35 @@ fn decompress_chunk(
             };
             delta_decode(&d)
         }
-        FLAG_RAW_CM => entropy_decode_bytes(payload, orig_len, model, matcher),
-        FLAG_DICT_CM | FLAG_DICT_CM_V10 => {
-            let d_len =
-                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-            dyn_dict_decode(
-                &entropy_decode_bytes(&payload[4..], d_len, model, matcher),
-                orig_len,
-            )
-            .map_err(|e| corrupt_err("DICT_CM", e))?
-        }
+        FLAG_DICT_CM | FLAG_DICT_CM_V10 => dyn_dict_decode(payload, orig_len)
+            .map_err(|e| corrupt_err("DICT_CM", e))?,
         FLAG_ZLIB_UNWRAP | FLAG_ZLIB_UNWRAP_V11 => {
+            if payload.len() < 5 {
+                return Err(corrupt_err(
+                    "ZLIB_UNWRAP",
+                    io::Error::new(io::ErrorKind::InvalidData, "Short zlib hdr"),
+                ));
+            }
             let sub_fmt = payload[0];
             let unw_len =
                 u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-            let unwrapped = if sub_fmt == 1 {
-                decode_hybrid_fast_payload(&payload[5..], unw_len)
-                    .map_err(|e| corrupt_err("ZLIB_UNWRAP", e))?
-            } else {
-                entropy_decode_bytes(
-                    &payload[4..],
-                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize,
-                    model,
-                    matcher,
-                )
-            };
+            if sub_fmt != 1 {
+                return Err(corrupt_err(
+                    "ZLIB_UNWRAP",
+                    io::Error::new(io::ErrorKind::InvalidData, "Unsupported legacy zlib format"),
+                ));
+            }
+            let unwrapped = decode_hybrid_fast_payload(&payload[5..], unw_len)
+                .map_err(|e| corrupt_err("ZLIB_UNWRAP", e))?;
             deflate_codec::rebuild_zlib_chunk(&unwrapped, orig_len)
                 .map_err(|e| corrupt_err("ZLIB_UNWRAP", e))?
         }
-        FLAG_CM_V9 => entropy_decode_bytes(payload, orig_len, model, matcher),
+        FLAG_RAW_CM | FLAG_CM_V9 => {
+            return Err(corrupt_err(
+                "LEGACY_CM",
+                io::Error::new(io::ErrorKind::InvalidData, "Legacy CM stream not supported"),
+            ))
+        }
         _ => {
             return Err(corrupt_err(
                 "HEADER",
@@ -3784,7 +3742,7 @@ fn compress_path(
 
 fn read_archive_header<R: Read>(
     reader: &mut R,
-) -> io::Result<(u8, bool, u64, Option<ApotheosisHeader>)> {
+) -> io::Result<(u8, u64, Option<ApotheosisHeader>)> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -3795,7 +3753,6 @@ fn read_archive_header<R: Read>(
     let mut total_b = [0u8; 8];
     reader.read_exact(&mut total_b)?;
     let mode = mode_b[0] & !(ULTRA_MODE_BIT | GLOBAL_WIKI_BIT | APOTHEOSIS_BIT);
-    let ultra = (mode_b[0] & ULTRA_MODE_BIT) != 0;
     let has_global_wiki = (mode_b[0] & GLOBAL_WIKI_BIT) != 0;
     let has_apotheosis = (mode_b[0] & APOTHEOSIS_BIT) != 0;
     let expected_total = u64::from_le_bytes(total_b);
@@ -3819,13 +3776,11 @@ fn read_archive_header<R: Read>(
         None
     };
 
-    Ok((mode, ultra, expected_total, apotheosis_hdr))
+    Ok((mode, expected_total, apotheosis_hdr))
 }
 
 struct ChunkStreamDecoder<'a, R: Read> {
     reader: &'a mut R,
-    model: ContextModel,
-    matcher: MatchModel,
     apotheosis_hdr: Option<ApotheosisHeader>,
     cur_buf: Vec<u8>,
     cur_pos: usize,
@@ -3852,8 +3807,6 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             orig_len,
             crc,
             &payload,
-            &mut self.model,
-            &mut self.matcher,
             self.apotheosis_hdr.as_ref(),
         )?;
         self.cur_pos = 0;
@@ -3907,11 +3860,9 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
 
 fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, ultra, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
-        model: ContextModel::new(ultra),
-        matcher: MatchModel::new(ultra),
         apotheosis_hdr,
         cur_buf: Vec::new(),
         cur_pos: 0,
@@ -3973,11 +3924,9 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
 
 fn list_archive(input: &Path) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, ultra, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
-        model: ContextModel::new(ultra),
-        matcher: MatchModel::new(ultra),
         apotheosis_hdr,
         cur_buf: Vec::new(),
         cur_pos: 0,
