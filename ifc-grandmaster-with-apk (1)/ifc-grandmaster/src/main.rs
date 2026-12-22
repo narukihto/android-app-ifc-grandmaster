@@ -1113,12 +1113,6 @@ impl WordTrigramGate {
         }
     }
 
-    fn reset(&mut self) {
-        self.table.fill((u16::MAX, u16::MAX));
-        self.w_prev2 = 0;
-        self.w_prev1 = 0;
-    }
-
     #[inline]
     fn slot(&self) -> usize {
         let h = (self.w_prev2 as usize).wrapping_mul(265_443_576_1usize)
@@ -1155,7 +1149,6 @@ fn apply_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8
         return input.to_vec();
     }
     let mut gate = WordTrigramGate::new();
-    gate.reset();
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0usize;
 
@@ -1203,7 +1196,6 @@ fn revert_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> io::R
         return Ok(input.to_vec());
     }
     let mut gate = WordTrigramGate::new();
-    gate.reset();
     let mut out = Vec::with_capacity(input.len() + 1024);
     let mut i = 0usize;
 
@@ -1652,26 +1644,6 @@ impl ContextMixer4Head {
         }
     }
 
-    fn reset(&mut self) {
-        for f in &mut self.order1 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order2 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order6 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.skip512 {
-            *f = Fenwick258::new();
-        }
-        self.mixed_fw = Fenwick258::new();
-        self.scaled_buf = [1u32; RC_ALPHA];
-        self.weights = [32, 32, 32, 32];
-        self.history.fill(0);
-        self.hist_pos = 0;
-    }
-
     #[inline]
     fn prev_byte(&self, back: usize) -> u8 {
         self.history[(self.hist_pos + 520 - back) % 520]
@@ -1778,7 +1750,6 @@ impl ContextMixer4Head {
     }
 }
 
-// Symmetric Range Coder 64-bit with unified step & carry-safe renormalization
 struct RangeEncoder64 {
     low: u64,
     range: u64,
@@ -3103,7 +3074,6 @@ fn compress_chunk(
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // Fix 1: Fast bypass BEFORE acquiring SaisSemaphore so MP4/ZIP/archives run at full I/O speed
     if raw.len() < 32 {
         return CompressedChunk {
             flags: FLAG_STORE,
@@ -3147,6 +3117,23 @@ fn compress_chunk(
 
     if !text_like {
         let delta = delta_encode(raw);
+        let delta_ent = shannon_entropy(&delta);
+
+        if delta_ent + 0.4 < ent {
+            let delta_rans = encode_order1_rans(&delta);
+            if delta_rans.len() + 4 < raw.len() {
+                let mut p = Vec::with_capacity(4 + delta_rans.len());
+                p.extend_from_slice(b"DLTR");
+                p.extend_from_slice(&delta_rans);
+                return CompressedChunk {
+                    flags: FLAG_DELTA,
+                    orig_len,
+                    crc,
+                    payload: p,
+                };
+            }
+        }
+
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&delta));
         if coded.len() < raw.len() {
             return CompressedChunk {
@@ -3160,7 +3147,7 @@ fn compress_chunk(
 
         let delta_rans = encode_order1_rans(&delta);
         drop(delta);
-        if delta_rans.len() < raw.len() {
+        if delta_rans.len() + 4 < raw.len() {
             let mut p = Vec::with_capacity(4 + delta_rans.len());
             p.extend_from_slice(b"DLTR");
             p.extend_from_slice(&delta_rans);
