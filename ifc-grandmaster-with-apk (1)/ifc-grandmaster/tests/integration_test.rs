@@ -89,7 +89,12 @@ fn build_zlib_stream(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn write_synthetic_wiki(path: &Path, target_bytes: usize, include_tables: bool, seed_offset: usize) {
+fn write_synthetic_wiki(
+    path: &Path,
+    target_bytes: usize,
+    include_tables: bool,
+    seed_offset: usize,
+) {
     let titles = [
         "Computer science",
         "Algorithm",
@@ -634,6 +639,108 @@ fn diag_apotheosis_page_cut_at_32mib() {
     );
 
     assert!(d_out.status.success(), "[32mib_cut] decompress failed");
+    assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diag_apotheosis_single_table_minimal() {
+    let dir = temp_work_dir("diag_single_table");
+    let input = dir.join("single_table.xml");
+    let archive = dir.join("single_table.ifc");
+    let restored = dir.join("restored.xml");
+
+    let page = "<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n  <page>\n    <title>Data compression</title>\n    <id>1000</id>\n    <revision>\n      <id>50000</id>\n      <timestamp>2024-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''Data compression''' relates to [[Algorithm]].\n{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n</text>\n    </revision>\n  </page>\n</mediawiki>\n";
+    let payload = page.repeat(12);
+    fs::write(&input, payload.as_bytes()).unwrap();
+
+    let orig_sz = fs::metadata(&input).unwrap().len();
+    let t0 = Instant::now();
+    let c_out = Command::new(bin_path())
+        .args([
+            "c",
+            input.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--ultra",
+        ])
+        .output()
+        .unwrap();
+    let c_sec = t0.elapsed().as_secs_f64();
+    assert!(
+        c_out.status.success(),
+        "[single_table] compress failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let t1 = Instant::now();
+    let d_out = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let d_sec = t1.elapsed().as_secs_f64();
+
+    eprintln!(
+        "[DIAG single_table] orig={orig_sz} comp={} c={c_sec:.3}s d={d_sec:.3}s ok={} stderr={:?}",
+        fs::metadata(&archive).unwrap().len(),
+        d_out.status.success(),
+        String::from_utf8_lossy(&d_out.stderr).trim()
+    );
+
+    assert!(d_out.status.success(), "[single_table] decompress failed");
+    assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diag_apotheosis_raw_table_only() {
+    let dir = temp_work_dir("diag_raw_table");
+    let input = dir.join("raw_table.txt");
+    let archive = dir.join("raw_table.ifc");
+    let restored = dir.join("restored.txt");
+
+    let tbl = "{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n";
+    let payload = tbl.repeat(64);
+    fs::write(&input, payload.as_bytes()).unwrap();
+
+    let orig_sz = fs::metadata(&input).unwrap().len();
+    let t0 = Instant::now();
+    let c_out = Command::new(bin_path())
+        .args([
+            "c",
+            input.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "--threads",
+            "2",
+            "--ultra",
+        ])
+        .output()
+        .unwrap();
+    let c_sec = t0.elapsed().as_secs_f64();
+    assert!(
+        c_out.status.success(),
+        "[raw_table] compress failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let t1 = Instant::now();
+    let d_out = Command::new(bin_path())
+        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let d_sec = t1.elapsed().as_secs_f64();
+
+    eprintln!(
+        "[DIAG raw_table] orig={orig_sz} comp={} c={c_sec:.3}s d={d_sec:.3}s ok={} stderr={:?}",
+        fs::metadata(&archive).unwrap().len(),
+        d_out.status.success(),
+        String::from_utf8_lossy(&d_out.stderr).trim()
+    );
+
+    assert!(d_out.status.success(), "[raw_table] decompress failed");
     assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
 
     let _ = fs::remove_dir_all(&dir);
