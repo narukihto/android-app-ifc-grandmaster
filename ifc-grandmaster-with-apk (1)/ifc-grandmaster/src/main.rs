@@ -1658,8 +1658,8 @@ impl ContextMixer4Head {
     fn new() -> Self {
         Self {
             order1: (0..256).map(|_| Fenwick258::new()).collect(),
-            order2: (0..4096).map(|_| Fenwick258::new()).collect(),
-            order6: (0..8192).map(|_| Fenwick258::new()).collect(),
+            order2: (0..16_384).map(|_| Fenwick258::new()).collect(),
+            order6: (0..32_768).map(|_| Fenwick258::new()).collect(),
             skip512: (0..256).map(|_| Fenwick258::new()).collect(),
             mixed_fw: Fenwick258::new(),
             scaled_buf: [1u32; RC_ALPHA],
@@ -1699,13 +1699,13 @@ impl ContextMixer4Head {
         let b1 = self.prev_byte(1) as usize;
         let b2 = self.prev_byte(2) as usize;
         let o1 = b1;
-        let o2 = ((b2 << 6) | (b1 >> 2)) & 0x0FFF;
+        let o2 = ((b2 << 8) | b1) & 0x3FFF;
         let mut h6 = 0x811C_9DC5u32;
         for k in 1..=6 {
             h6 ^= self.prev_byte(k) as u32;
             h6 = h6.wrapping_mul(0x0100_0193);
         }
-        let o6 = (h6 as usize) & 0x1FFF;
+        let o6 = (h6 as usize) & 0x7FFF;
         let s512 = self.prev_byte(512) as usize;
         (o1, o2, o6, s512)
     }
