@@ -398,10 +398,9 @@ fn test_enwik9_1gb_target_40_to_60_mb_and_roundtrip() {
     {
         let mut writer =
             std::io::BufWriter::with_capacity(1024 * 1024, File::create(&input).unwrap());
-        writer
-            .write_all(b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n")
-            .unwrap();
-        let mut written = 64usize;
+        let header = b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n";
+        writer.write_all(header).unwrap();
+        let mut written = header.len();
         let mut i = 0usize;
         while written < target_bytes {
             let t = titles[i % titles.len()];
