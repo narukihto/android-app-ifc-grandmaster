@@ -47,10 +47,10 @@ const ULTRA_MODE_BIT: u8 = 0x80;
 const GLOBAL_WIKI_BIT: u8 = 0x40;
 const APOTHEOSIS_BIT: u8 = 0x20;
 
-// Chunking & RAM Caps (strict < 248 MB mobile budget)
-const CHUNK_SIZE_STD: usize = 32 * 1024 * 1024;
+// Chunking & RAM Caps (strict < 220 MB mobile budget)
+const CHUNK_SIZE_STD: usize = 16 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
-const BWT_BLOCK_SIZE_STD: usize = 32 * 1024 * 1024;
+const BWT_BLOCK_SIZE_STD: usize = 16 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_SAIS_WORKERS: usize = 2;
@@ -376,7 +376,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// STRICT MOBILE RAM SEMAPHORE (MAX 2 CONCURRENT SA-IS WORKERS)
+// STRICT MOBILE RAM SEMAPHORE (MAX 2 CONCURRENT SA-IS / CHUNK WORKERS)
 // ============================================================================
 
 struct SaisSemaphore {
@@ -1916,11 +1916,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn compress_apotheosis_chunk(
-    raw: &[u8],
-    header: Option<&ApotheosisHeader>,
-    sais_sem: &SaisSemaphore,
-) -> Option<Vec<u8>> {
+fn compress_apotheosis_chunk(raw: &[u8], header: Option<&ApotheosisHeader>) -> Option<Vec<u8>> {
     let (reordered, perm) = reorder_pages_in_chunk(raw);
     let folded = apotheosis_fold(&reordered, header);
     drop(reordered);
@@ -1928,10 +1924,7 @@ fn compress_apotheosis_chunk(
     drop(folded);
 
     let gated_len = gated.len() as u32;
-    let (bwt_col, primary_idx) = {
-        let _permit = sais_sem.acquire();
-        bwt_encode(&gated)
-    };
+    let (bwt_col, primary_idx) = bwt_encode(&gated);
     drop(gated);
 
     let rle = mtf_rle0_encode(&bwt_col);
@@ -2125,7 +2118,7 @@ fn omega_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
     multi_table_rans_decode_with_max(payload, OMEGA_TABLES)
 }
 
-fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize, sais_sem: &SaisSemaphore) -> Vec<u8> {
+fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize) -> Vec<u8> {
     let num_blocks = (data.len() + bwt_block_size - 1) / bwt_block_size.max(1);
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -2136,10 +2129,7 @@ fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize, sais_sem: &SaisS
             ((b_idx + 1) * bwt_block_size).min(data.len()),
         );
         let block = &data[s..e];
-        let (bwt_col, primary_idx) = {
-            let _permit = sais_sem.acquire();
-            bwt_encode(block)
-        };
+        let (bwt_col, primary_idx) = bwt_encode(block);
         let rle = mtf_rle0_encode(&bwt_col);
         drop(bwt_col);
         let coded = omega_rans_encode(&rle);
@@ -2203,11 +2193,7 @@ fn decode_bwt_mtf_rle0_rans(payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn compress_omega_max_chunk(
-    raw: &[u8],
-    global_wiki: Option<&GlobalWikiIndex>,
-    sais_sem: &SaisSemaphore,
-) -> Option<Vec<u8>> {
+fn compress_omega_max_chunk(raw: &[u8], global_wiki: Option<&GlobalWikiIndex>) -> Option<Vec<u8>> {
     let wiki_active = global_wiki.is_some();
     let (stage1_tag, stage1_data) = if is_text_like(raw) || wiki_active {
         (0u8, raw.to_vec())
@@ -2220,7 +2206,7 @@ fn compress_omega_max_chunk(
             (0u8, raw.to_vec())
         }
     };
-    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD, sais_sem);
+    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD);
     drop(stage1_data);
     let mut out = Vec::with_capacity(5 + encoded.len());
     out.push(stage1_tag);
@@ -3108,6 +3094,8 @@ fn compress_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     sais_sem: &SaisSemaphore,
 ) -> CompressedChunk {
+    let _permit = sais_sem.acquire();
+
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
     if raw.len() < 32 {
@@ -3196,7 +3184,7 @@ fn compress_chunk(
 
     if text_like {
         if ultra || apotheosis_hdr.is_some() {
-            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr, sais_sem) {
+            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr) {
                 return CompressedChunk {
                     flags: FLAG_APOTHEOSIS,
                     orig_len,
@@ -3205,7 +3193,7 @@ fn compress_chunk(
                 };
             }
         }
-        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki, sais_sem) {
+        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki) {
             return CompressedChunk {
                 flags: FLAG_OMEGA_MAX,
                 orig_len,
@@ -3663,7 +3651,7 @@ fn compress_path(
     }
 
     let sais_sem = Arc::new(SaisSemaphore::new(MAX_CONCURRENT_SAIS_WORKERS));
-    let chan_cap = num_threads.max(1).min(4);
+    let chan_cap = 1usize;
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(chan_cap);
     let (res_tx, res_rx) = mpsc::sync_channel::<(usize, CompressedChunk)>(chan_cap);
     let shared_rx = Arc::new(Mutex::new(job_rx));
