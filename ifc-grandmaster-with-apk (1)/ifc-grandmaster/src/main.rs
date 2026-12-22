@@ -59,12 +59,16 @@ const IO_BUF_SIZE: usize = 256 * 1024;
 const VERIFY_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
+const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
+const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
 // Apotheosis Index Limits (RAM-bounded for Android)
 const APOTHEOSIS_MAX_TITLES: usize = 65_536;
 const APOTHEOSIS_MAX_WORDS: usize = 16_384;
+const APOTHEOSIS_ULTRA_MAX_WORDS: usize = 262_144;
+const APOTHEOSIS_ULTRA_MAX_TITLES: usize = 262_144;
 const GLOBAL_WIKI_MAX_TITLES: usize = 32_768;
 const GLOBAL_WIKI_SCAN_BUF: usize = 1024 * 1024;
 
@@ -383,7 +387,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// STRICT MOBILE RAM SEMAPHORE (1 IN STD, 2 IN ULTRA)
+// STRICT MOBILE RAM SEMAPHORE (1 IN STD, FULL NUM_THREADS IN ULTRA)
 // ============================================================================
 
 struct SaisSemaphore {
@@ -437,11 +441,11 @@ struct ApotheosisHeader {
 
 impl ApotheosisHeader {
     fn build(titles: Vec<Vec<u8>>, morph_vocab: Vec<Vec<u8>>) -> Self {
-        let mut title_to_id = HashMap::with_capacity(titles.len().min(APOTHEOSIS_MAX_TITLES) * 2);
+        let mut title_to_id = HashMap::with_capacity(titles.len().min(APOTHEOSIS_ULTRA_MAX_TITLES) * 2);
         for (i, t) in titles.iter().enumerate() {
             title_to_id.entry(t.clone()).or_insert(i as u32);
         }
-        let mut word_to_id = HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_MAX_WORDS) * 2);
+        let mut word_to_id = HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_ULTRA_MAX_WORDS) * 2);
         for (i, w) in morph_vocab.iter().enumerate() {
             word_to_id.entry(w.clone()).or_insert(i as u16);
         }
@@ -496,7 +500,7 @@ impl ApotheosisHeader {
         }
         let mut off = 4usize;
         let t_count = read_varint(body, &mut off)? as usize;
-        if t_count > APOTHEOSIS_MAX_TITLES * 2 {
+        if t_count > APOTHEOSIS_ULTRA_MAX_TITLES * 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Title count overflow"));
         }
         let mut titles = Vec::with_capacity(t_count);
@@ -515,7 +519,7 @@ impl ApotheosisHeader {
             titles.push(cur);
         }
         let w_count = read_varint(body, &mut off)? as usize;
-        if w_count > APOTHEOSIS_MAX_WORDS * 2 {
+        if w_count > APOTHEOSIS_ULTRA_MAX_WORDS * 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Morph vocab overflow"));
         }
         let mut morph_vocab = Vec::with_capacity(w_count);
@@ -554,10 +558,21 @@ fn split_morphological_tokens<'a>(tok: &'a [u8], out: &mut Vec<&'a [u8]>) {
     }
 }
 
-fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<ApotheosisHeader>> {
+fn scan_apotheosis_header(path: &Path, file_size: u64, ultra: bool) -> io::Result<Option<ApotheosisHeader>> {
     if file_size < 1024 * 1024 {
         return Ok(None);
     }
+    let max_titles = if ultra {
+        APOTHEOSIS_ULTRA_MAX_TITLES
+    } else {
+        APOTHEOSIS_MAX_TITLES
+    };
+    let max_words = if ultra {
+        APOTHEOSIS_ULTRA_MAX_WORDS
+    } else {
+        APOTHEOSIS_MAX_WORDS
+    };
+
     let mut reader = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
     let mut probe = vec![0u8; 64 * 1024];
     let pn = reader.read(&mut probe)?;
@@ -566,9 +581,9 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
     }
 
     let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
-    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_TITLES);
-    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
-    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
+    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(max_titles);
+    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(max_words);
+    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(max_words);
 
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
     let mut carry: Vec<u8> = Vec::with_capacity(16_384);
@@ -586,8 +601,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
             if let Some(end) = find_subslice(&carry, b"</title>", after) {
                 let title = &carry[after..end];
                 if !title.is_empty() && title.len() <= 256 {
-                    if title_freq.len() < APOTHEOSIS_MAX_TITLES * 2 || title_freq.contains_key(title)
-                    {
+                    if title_freq.len() < max_titles * 2 || title_freq.contains_key(title) {
                         *title_freq.entry(title.to_vec()).or_insert(0) += 1;
                     }
                 }
@@ -613,7 +627,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
                         let h = fnv1a_64(p);
                         let ctx = h ^ prev_tok_h.rotate_left(13);
                         prev_tok_h = h;
-                        if word_freq.len() < APOTHEOSIS_MAX_WORDS * 2 || word_freq.contains_key(*p) {
+                        if word_freq.len() < max_words * 2 || word_freq.contains_key(*p) {
                             *word_freq.entry(p.to_vec()).or_insert(0) += 1;
                             let sh = word_simhash.entry(p.to_vec()).or_insert(0);
                             *sh ^= ctx;
@@ -637,7 +651,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
 
     let mut ranked_titles: Vec<(Vec<u8>, u32)> = title_freq.into_iter().collect();
     ranked_titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked_titles.truncate(APOTHEOSIS_MAX_TITLES);
+    ranked_titles.truncate(max_titles);
     let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
     titles.sort_unstable();
 
@@ -650,7 +664,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
         })
         .collect();
     ranked_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-    ranked_words.truncate(APOTHEOSIS_MAX_WORDS);
+    ranked_words.truncate(max_words);
     ranked_words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let morph_vocab: Vec<Vec<u8>> = ranked_words.into_iter().map(|(_, _, w)| w).collect();
 
@@ -1912,7 +1926,11 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn compress_apotheosis_chunk(raw: &[u8], header: Option<&ApotheosisHeader>) -> Option<Vec<u8>> {
+fn compress_apotheosis_chunk(
+    raw: &[u8],
+    header: Option<&ApotheosisHeader>,
+    sais_sem: &SaisSemaphore,
+) -> Option<Vec<u8>> {
     let (reordered, perm) = reorder_pages_in_chunk(raw);
     let folded = apotheosis_fold(&reordered, header);
     drop(reordered);
@@ -1920,7 +1938,10 @@ fn compress_apotheosis_chunk(raw: &[u8], header: Option<&ApotheosisHeader>) -> O
     drop(folded);
 
     let gated_len = gated.len() as u32;
-    let (bwt_col, primary_idx) = bwt_encode(&gated);
+    let (bwt_col, primary_idx) = {
+        let _permit = sais_sem.acquire();
+        bwt_encode(&gated)
+    };
     drop(gated);
 
     let rle = mtf_rle0_encode(&bwt_col);
@@ -2114,7 +2135,11 @@ fn omega_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
     multi_table_rans_decode_with_max(payload, OMEGA_TABLES)
 }
 
-fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize) -> Vec<u8> {
+fn encode_bwt_mtf_rle0_rans(
+    data: &[u8],
+    bwt_block_size: usize,
+    sais_sem: &SaisSemaphore,
+) -> Vec<u8> {
     let num_blocks = (data.len() + bwt_block_size - 1) / bwt_block_size.max(1);
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -2125,7 +2150,10 @@ fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize) -> Vec<u8> {
             ((b_idx + 1) * bwt_block_size).min(data.len()),
         );
         let block = &data[s..e];
-        let (bwt_col, primary_idx) = bwt_encode(block);
+        let (bwt_col, primary_idx) = {
+            let _permit = sais_sem.acquire();
+            bwt_encode(block)
+        };
         let rle = mtf_rle0_encode(&bwt_col);
         drop(bwt_col);
         let coded = omega_rans_encode(&rle);
@@ -2189,7 +2217,11 @@ fn decode_bwt_mtf_rle0_rans(payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn compress_omega_max_chunk(raw: &[u8], global_wiki: Option<&GlobalWikiIndex>) -> Option<Vec<u8>> {
+fn compress_omega_max_chunk(
+    raw: &[u8],
+    global_wiki: Option<&GlobalWikiIndex>,
+    sais_sem: &SaisSemaphore,
+) -> Option<Vec<u8>> {
     let wiki_active = global_wiki.is_some();
     let (stage1_tag, stage1_data) = if is_text_like(raw) || wiki_active {
         (0u8, raw.to_vec())
@@ -2202,7 +2234,7 @@ fn compress_omega_max_chunk(raw: &[u8], global_wiki: Option<&GlobalWikiIndex>) -
             (0u8, raw.to_vec())
         }
     };
-    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD);
+    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD, sais_sem);
     drop(stage1_data);
     let mut out = Vec::with_capacity(5 + encoded.len());
     out.push(stage1_tag);
@@ -3082,6 +3114,15 @@ struct CompressedChunk {
     payload: Vec<u8>,
 }
 
+#[inline]
+fn effective_high_entropy_threshold(ultra: bool, raw_len: usize) -> f64 {
+    if ultra && raw_len > ULTRA_ENTROPY_BYPASS_MIN_BYTES {
+        ULTRA_HIGH_ENTROPY_THRESHOLD
+    } else {
+        HIGH_ENTROPY_THRESHOLD
+    }
+}
+
 fn compress_chunk(
     raw: &[u8],
     lz: &mut FastLzMatcher,
@@ -3103,8 +3144,9 @@ fn compress_chunk(
     }
     let ent = shannon_entropy(raw);
     let text_like = is_text_like(raw) || is_wiki_xml_chunk(raw);
+    let entropy_threshold = effective_high_entropy_threshold(ultra, raw.len());
 
-    if ent >= HIGH_ENTROPY_THRESHOLD && text_like {
+    if ent >= entropy_threshold && text_like {
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -3112,8 +3154,6 @@ fn compress_chunk(
             payload: raw.to_vec(),
         };
     }
-
-    let _permit = sais_sem.acquire();
 
     if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&unwrapped));
@@ -3179,7 +3219,7 @@ fn compress_chunk(
         }
     }
 
-    if ent >= HIGH_ENTROPY_THRESHOLD {
+    if ent >= entropy_threshold {
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -3206,7 +3246,7 @@ fn compress_chunk(
 
     if text_like {
         if ultra || apotheosis_hdr.is_some() {
-            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr) {
+            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr, sais_sem) {
                 return CompressedChunk {
                     flags: FLAG_APOTHEOSIS,
                     orig_len,
@@ -3215,7 +3255,7 @@ fn compress_chunk(
                 };
             }
         }
-        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki) {
+        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki, sais_sem) {
             return CompressedChunk {
                 flags: FLAG_OMEGA_MAX,
                 orig_len,
@@ -3640,7 +3680,7 @@ fn compress_path(
     };
 
     let apotheosis_hdr = if mode == MODE_SINGLE_FILE {
-        scan_apotheosis_header(input, expected_total)?
+        scan_apotheosis_header(input, expected_total, ultra)?
     } else {
         None
     };
@@ -3673,7 +3713,7 @@ fn compress_path(
     }
 
     let max_sais_workers = if ultra {
-        MAX_CONCURRENT_SAIS_WORKERS_ULTRA
+        num_threads
     } else {
         MAX_CONCURRENT_SAIS_WORKERS_STD
     };
