@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FLAG_OMEGA_MAX: u8 = 8;
+const FLAG_APOTHEOSIS: u8 = 12;
 
 fn bin_path() -> PathBuf {
     if let Ok(p) = std::env::var("CARGO_BIN_EXE_ifc") {
@@ -94,8 +95,8 @@ fn test_repetitive_structured_text_xml_json() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX),
-        "expected HYBRID_FAST (6), TextFold (1), DynDict (5), BWT_WRT (7), or OMEGA_MAX (8), got {}",
+        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX | FLAG_APOTHEOSIS),
+        "expected HYBRID_FAST (6), TextFold (1), DynDict (5), BWT_WRT (7), OMEGA_MAX (8), or APOTHEOSIS (12), got {}",
         flag
     );
 
@@ -311,7 +312,7 @@ fn test_ultra_flag_roundtrip_and_flag() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX),
+        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX | FLAG_APOTHEOSIS),
         "unexpected flag in ultra mode: {}",
         flag
     );
