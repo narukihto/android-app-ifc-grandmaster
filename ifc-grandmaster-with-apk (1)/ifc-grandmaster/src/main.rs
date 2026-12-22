@@ -720,7 +720,7 @@ fn is_wiki_xml_chunk(data: &[u8]) -> bool {
 }
 
 // ============================================================================
-// STAGE 2: TOPIC-CLUSTERED ARTICLE REORDERING + FOLDING + TABLE TRANSPOSE
+// STAGE 2: TOPIC-CLUSTERED ARTICLE REORDERING + LOSSLESS FOLDING
 // ============================================================================
 
 fn compute_simhash_64(slice: &[u8]) -> u64 {
@@ -907,34 +907,8 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             continue;
         }
 
-        if input[pos..].starts_with(b"{|\n") {
-            if let Some(end_tbl) = find_subslice(input, b"\n|}", pos + 3) {
-                let tbl_body = &input[pos + 3..end_tbl];
-                let rows: Vec<&[u8]> = tbl_body.split(|&b| b == b'\n').collect();
-                if rows.len() >= 3 {
-                    let split_rows: Vec<Vec<&[u8]>> = rows
-                        .iter()
-                        .map(|r| r.split(|&b| b == b'|').map(|c| c.trim_ascii()).collect())
-                        .collect();
-                    let cols = split_rows[0].len();
-                    if (2..=64).contains(&cols) && split_rows.iter().all(|r| r.len() == cols) {
-                        out.push(ESCAPE_BYTE);
-                        out.push(OP_TABLE_TRANSPOSE);
-                        out.extend_from_slice(&(rows.len() as u16).to_le_bytes());
-                        out.push(cols as u8);
-                        for c in 0..cols {
-                            for r in 0..rows.len() {
-                                let cell = split_rows[r][c];
-                                push_varint(&mut out, cell.len() as u64);
-                                out.extend_from_slice(cell);
-                            }
-                        }
-                        pos = end_tbl + 3;
-                        continue;
-                    }
-                }
-            }
-        }
+        // OP_TABLE_TRANSPOSE intentionally disabled: cell trimming/rebuilding is
+        // non-bijective and caused APOTHEOSIS length mismatch on MediaWiki tables.
 
         if let Some(hdr) = header {
             if input[pos..].starts_with(b"[[") {
@@ -1077,7 +1051,10 @@ fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Res
                 let rows = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
                 let cols = input[pos + 2] as usize;
                 pos += 3;
-                let mut cells = vec![Vec::new(); rows * cols];
+                let total_cells = rows
+                    .checked_mul(cols)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Table size overflow"))?;
+                let mut cells = vec![Vec::new(); total_cells];
                 for c in 0..cols {
                     for r in 0..rows {
                         let clen = read_varint(input, &mut pos)? as usize;
