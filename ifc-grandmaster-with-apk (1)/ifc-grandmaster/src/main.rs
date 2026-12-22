@@ -100,6 +100,9 @@ const OP_TRIGRAM_TOP2: u8 = 0x14;
 const OP_YEAR_DELTA: u8 = 0x15;
 const OP_TS_DELTA: u8 = 0x16;
 
+// Internal payload-only codec-run tag (1 byte at start of pre-folded buffer only when active)
+const CODEC_RUN_MAGIC: u8 = 0xA5;
+
 const TEMPLATE_FIELDS: &[&[u8]] = &[
     b"| title =",
     b"| url =",
@@ -386,7 +389,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// SAFE LOSSLESS BASE64 / HEX PREPROCESSOR (ROUND-TRIP VERIFIED)
+// SAFE LOSSLESS BASE64 / HEX PREPROCESSOR (PAYLOAD-SCOPED, ROUND-TRIP)
 // ============================================================================
 
 const B64_ALPHABET: &[u8; 64] =
@@ -530,9 +533,9 @@ fn try_decode_hex_verified(tok: &[u8]) -> Option<(bool, Vec<u8>)> {
     }
 }
 
-/// يكتشف سلاسل Base64 و Hex الأطول من 64 حرفاً ويحولها إلى بايتات خام مع تحقق Round-Trip إجباري.
-fn transform_encoded_runs(input: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(input.len());
+fn transform_encoded_runs(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() + 1);
+    out.push(CODEC_RUN_MAGIC);
     let mut changed = false;
     let mut i = 0usize;
     while i < input.len() {
@@ -547,22 +550,26 @@ fn transform_encoded_runs(input: &[u8]) -> (Vec<u8>, bool) {
             let tok = &input[start..i];
             if tok.len() > 64 {
                 if let Some((upper, raw)) = try_decode_hex_verified(tok) {
-                    out.push(ESCAPE_BYTE);
-                    out.push(0x1E);
-                    out.push(if upper { 1 } else { 0 });
-                    push_varint(&mut out, raw.len() as u64);
-                    out.extend_from_slice(&raw);
-                    changed = true;
-                    continue;
+                    if raw.len() + 8 < tok.len() {
+                        out.push(ESCAPE_BYTE);
+                        out.push(0x1E);
+                        out.push(if upper { 1 } else { 0 });
+                        push_varint(&mut out, raw.len() as u64);
+                        out.extend_from_slice(&raw);
+                        changed = true;
+                        continue;
+                    }
                 }
                 if let Some(raw) = try_decode_base64_verified(tok) {
-                    out.push(ESCAPE_BYTE);
-                    out.push(0x1D);
-                    push_varint(&mut out, tok.len() as u64);
-                    push_varint(&mut out, raw.len() as u64);
-                    out.extend_from_slice(&raw);
-                    changed = true;
-                    continue;
+                    if raw.len() + 10 < tok.len() {
+                        out.push(ESCAPE_BYTE);
+                        out.push(0x1D);
+                        push_varint(&mut out, tok.len() as u64);
+                        push_varint(&mut out, raw.len() as u64);
+                        out.extend_from_slice(&raw);
+                        changed = true;
+                        continue;
+                    }
                 }
             }
             for &ch in tok {
@@ -583,33 +590,37 @@ fn transform_encoded_runs(input: &[u8]) -> (Vec<u8>, bool) {
             i += 1;
         }
     }
-    (out, changed)
+    changed.then_some(out)
 }
 
 fn restore_encoded_runs(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
+    if input.is_empty() || input[0] != CODEC_RUN_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Missing codec run tag"));
+    }
+    let body = &input[1..];
+    let mut out = Vec::with_capacity(body.len());
     let mut i = 0usize;
-    while i < input.len() {
-        let b = input[i];
+    while i < body.len() {
+        let b = body[i];
         if b != ESCAPE_BYTE {
             out.push(b);
             i += 1;
             continue;
         }
         i += 1;
-        if i >= input.len() {
+        if i >= body.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated codec run esc"));
         }
-        let op = input[i];
+        let op = body[i];
         i += 1;
         match op {
             0x1D => {
-                let orig_len = read_varint(input, &mut i)? as usize;
-                let raw_len = read_varint(input, &mut i)? as usize;
-                if i + raw_len > input.len() {
+                let orig_len = read_varint(body, &mut i)? as usize;
+                let raw_len = read_varint(body, &mut i)? as usize;
+                if i + raw_len > body.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated b64 run"));
                 }
-                let enc = b64_encode_verified(&input[i..i + raw_len]);
+                let enc = b64_encode_verified(&body[i..i + raw_len]);
                 if enc.len() != orig_len {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "b64 roundtrip len"));
                 }
@@ -617,16 +628,16 @@ fn restore_encoded_runs(input: &[u8]) -> io::Result<Vec<u8>> {
                 i += raw_len;
             }
             0x1E => {
-                if i >= input.len() {
+                if i >= body.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated hex hdr"));
                 }
-                let upper = input[i] != 0;
+                let upper = body[i] != 0;
                 i += 1;
-                let raw_len = read_varint(input, &mut i)? as usize;
-                if i + raw_len > input.len() {
+                let raw_len = read_varint(body, &mut i)? as usize;
+                if i + raw_len > body.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated hex run"));
                 }
-                out.extend_from_slice(&hex_encode_verified(&input[i..i + raw_len], upper));
+                out.extend_from_slice(&hex_encode_verified(&body[i..i + raw_len], upper));
                 i += raw_len;
             }
             _ => {
@@ -2188,10 +2199,14 @@ fn compress_apotheosis_chunk(
     ultra: bool,
 ) -> Option<Vec<u8>> {
     let (pre_buf, codec_runs_applied) = if ultra && raw.len() > 64 {
-        transform_encoded_runs(raw)
+        match transform_encoded_runs(raw) {
+            Some(t) => (t, true),
+            None => (raw.to_vec(), false),
+        }
     } else {
         (raw.to_vec(), false)
     };
+
     let (reordered, perm) = reorder_pages_in_chunk(&pre_buf);
     let folded = apotheosis_fold(&reordered, header);
     drop(reordered);
@@ -2215,15 +2230,10 @@ fn compress_apotheosis_chunk(
     drop(rle_bytes);
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
-    let mut out = Vec::with_capacity(18 + perm_bytes + coded.len());
-    let mut meta_flags = if perm.is_some() { 1u8 } else { 0u8 };
-    if codec_runs_applied {
-        meta_flags |= 0x02;
-    }
-    if ultra {
-        meta_flags |= 0x04;
-    }
-    out.push(meta_flags);
+    let extra_tag_len = if codec_runs_applied { 1 } else { 0 };
+    let mut out = Vec::with_capacity(17 + perm_bytes + extra_tag_len + coded.len());
+    // Keep byte 0 strictly 0 or 1 to preserve hdr_tail compatibility
+    out.push(if perm.is_some() { 1u8 } else { 0u8 });
     out.extend_from_slice(&gated_len.to_le_bytes());
     out.extend_from_slice(&primary_idx.to_le_bytes());
 
@@ -2235,6 +2245,9 @@ fn compress_apotheosis_chunk(
     }
     out.extend_from_slice(&rle_byte_len.to_le_bytes());
     out.extend_from_slice(&(coded.len() as u32).to_le_bytes());
+    if codec_runs_applied {
+        out.push(CODEC_RUN_MAGIC);
+    }
     out.extend_from_slice(&coded);
     (out.len() < raw.len()).then_some(out)
 }
@@ -2243,6 +2256,7 @@ fn decompress_apotheosis_chunk(
     payload: &[u8],
     orig_len: usize,
     header: Option<&ApotheosisHeader>,
+    ultra: bool,
 ) -> io::Result<Vec<u8>> {
     if payload.len() < 9 {
         return Err(io::Error::new(
@@ -2250,10 +2264,7 @@ fn decompress_apotheosis_chunk(
             "Short APOTHEOSIS hdr",
         ));
     }
-    let meta_flags = payload[0];
-    let has_perm = (meta_flags & 0x01) != 0;
-    let codec_runs_applied = (meta_flags & 0x02) != 0;
-    let ultra_mixer = (meta_flags & 0x04) != 0;
+    let has_perm = payload[0] != 0;
     let gated_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let mut off = 9usize;
@@ -2302,6 +2313,12 @@ fn decompress_apotheosis_chunk(
     ]) as usize;
     off += 8;
 
+    let mut codec_runs_applied = false;
+    if off < payload.len() && payload[off] == CODEC_RUN_MAGIC && off + 1 + coded_len == payload.len() {
+        codec_runs_applied = true;
+        off += 1;
+    }
+
     if off + coded_len > payload.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2316,7 +2333,7 @@ fn decompress_apotheosis_chunk(
     }
 
     let mut rle_bytes =
-        apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, ultra_mixer)?;
+        apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, ultra)?;
     if rle_bytes.len() < rle_byte_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3514,7 +3531,7 @@ fn compress_chunk(
         }
     }
 
-    if text_like || ultra {
+    if text_like {
         if ultra || apotheosis_hdr.is_some() {
             if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr, sais_sem, ultra) {
                 return CompressedChunk {
@@ -3565,6 +3582,7 @@ fn decompress_chunk(
     expected_crc: u32,
     payload: &[u8],
     apotheosis_hdr: Option<&ApotheosisHeader>,
+    ultra: bool,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => {
@@ -3576,7 +3594,7 @@ fn decompress_chunk(
             }
             payload.to_vec()
         }
-        FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr)
+        FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr, ultra)
             .map_err(|e| corrupt_err("APOTHEOSIS", e))?,
         FLAG_OMEGA_MAX => {
             decompress_omega_max_chunk(payload, orig_len).map_err(|e| corrupt_err("OMEGA_MAX", e))?
@@ -4059,7 +4077,7 @@ fn compress_path(
 
 fn read_archive_header<R: Read>(
     reader: &mut R,
-) -> io::Result<(u8, u64, Option<ApotheosisHeader>)> {
+) -> io::Result<(u8, u64, bool, Option<ApotheosisHeader>)> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -4069,6 +4087,7 @@ fn read_archive_header<R: Read>(
     reader.read_exact(&mut mode_b)?;
     let mut total_b = [0u8; 8];
     reader.read_exact(&mut total_b)?;
+    let is_ultra = (mode_b[0] & ULTRA_MODE_BIT) != 0;
     let mode = mode_b[0] & !(ULTRA_MODE_BIT | GLOBAL_WIKI_BIT | APOTHEOSIS_BIT);
     let has_global_wiki = (mode_b[0] & GLOBAL_WIKI_BIT) != 0;
     let has_apotheosis = (mode_b[0] & APOTHEOSIS_BIT) != 0;
@@ -4093,12 +4112,13 @@ fn read_archive_header<R: Read>(
         None
     };
 
-    Ok((mode, expected_total, apotheosis_hdr))
+    Ok((mode, expected_total, is_ultra, apotheosis_hdr))
 }
 
 struct ChunkStreamDecoder<'a, R: Read> {
     reader: &'a mut R,
     apotheosis_hdr: Option<ApotheosisHeader>,
+    ultra: bool,
     cur_buf: Vec<u8>,
     cur_pos: usize,
     done: bool,
@@ -4125,6 +4145,7 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             crc,
             &payload,
             self.apotheosis_hdr.as_ref(),
+            self.ultra,
         )?;
         self.cur_pos = 0;
         Ok(true)
@@ -4177,10 +4198,11 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
 
 fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, is_ultra, apotheosis_hdr) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
         apotheosis_hdr,
+        ultra: is_ultra,
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -4241,10 +4263,11 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
 
 fn list_archive(input: &Path) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, is_ultra, apotheosis_hdr) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
         apotheosis_hdr,
+        ultra: is_ultra,
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
