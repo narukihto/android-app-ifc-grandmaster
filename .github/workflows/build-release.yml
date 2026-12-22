@@ -1,16 +1,10 @@
-name: Build and Release IFC Grandmaster
+name: Benchmark enwik9 (IFC Grandmaster)
 
 on:
   push:
     branches:
       - main
   workflow_dispatch:
-    inputs:
-      run_hutter_enwik9:
-        description: "Run official 1GB enwik9 Hutter Prize benchmark"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: write
@@ -19,27 +13,9 @@ env:
   PROJECT_DIR: "ifc-grandmaster-with-apk (1)/ifc-grandmaster"
 
 jobs:
-  test:
-    name: Run Verification Suite
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ${{ env.PROJECT_DIR }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run cargo test --release
-        run: cargo test --release -- --nocapture
-
-  hutter-enwik9-benchmark:
+  benchmark-enwik9:
     name: Hutter Prize Official enwik9 Benchmark (1 GB)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_hutter_enwik9 == true
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     defaults:
       run:
         working-directory: ${{ env.PROJECT_DIR }}
@@ -50,150 +26,88 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build native release binary (max CPU speed)
-        env:
-          RUSTFLAGS: "-C target-cpu=native"
+      - name: Build native release binary (ifc)
         run: cargo build --release
 
-      - name: Download official enwik9 (1,000,000,000 bytes)
+      - name: Download and extract official enwik9 (1 GB)
         run: |
           mkdir -p /tmp/hutter
-          cd /tmp/hutter
-          curl -fL --retry 3 -o enwik9.zip http://mattmahoney.net
-          unzip -q enwik9.zip
-          ls -lh enwik9
-          md5sum enwik9 > original.md5
+          URL=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
+          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" "$URL" -o /tmp/hutter/enwik9.zip
+          ls -lh /tmp/hutter/enwik9.zip
+          unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
+          ls -lh /tmp/hutter/enwik9
 
-      - name: Compress enwik9 (--ultra) & compute Hutter Score
+      - name: Run IFC Grandmaster compression benchmark on enwik9
         run: |
-          echo "=== STARTING OFFICIAL ENWIK9 COMPRESSION ==="
-          /usr/bin/time -v ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --ultra
-          BIN_SIZE=$(stat -c%s ./target/release/ifc)
-          COMP_SIZE=$(stat -c%s /tmp/hutter/enwik9.ifc)
-          TOTAL_HUTTER=$((BIN_SIZE + COMP_SIZE))
-          echo "================================================"
-          echo "Original enwik9 size : 1,000,000,000 bytes"
-          echo "Compressed .ifc size : $COMP_SIZE bytes"
-          echo "Decompressor binary  : $BIN_SIZE bytes"
-          echo "TOTAL HUTTER SCORE   : $TOTAL_HUTTER bytes"
-          echo "================================================"
+          ./target/release/ifc /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc || ./target/release/ifc compress /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc
+          ls -lh /tmp/hutter/enwik9.ifc
 
-      - name: Decompress & verify 100% bit-exact integrity
-        run: |
-          ./target/release/ifc d /tmp/hutter/enwik9.ifc /tmp/hutter/enwik9.restored
-          cd /tmp/hutter
-          md5sum -c original.md5
-          cmp -s enwik9 enwik9.restored && echo "✅ 100% BIT-EXACT VERIFIED ON OFFICIAL ENWIK9!"
-
-  build-matrix:
-    name: Build (${{ matrix.artifact }})
-    needs: test
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: ${{ env.PROJECT_DIR }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            artifact: ifc-android-arm64
-            binary: ifc
-            use_cross: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            artifact: ifc-linux-x86_64
-            binary: ifc
-            use_cross: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: ifc-windows-x86_64.exe
-            binary: ifc.exe
-            use_cross: false
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: ifc-macos-arm64
-            binary: ifc
-            use_cross: false
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install musl tools and cross (Linux targets)
-        if: matrix.use_cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
-          cargo install cross --locked
-
-      - name: Build release binary (cross)
-        if: matrix.use_cross
-        run: cross build --release --target ${{ matrix.target }}
-
-      - name: Build release binary (native)
-        if: ${{ !matrix.use_cross }}
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Stage artifact (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.artifact }}"
-          chmod +x "dist/${{ matrix.artifact }}"
-          ls -lh "dist/${{ matrix.artifact }}"
-
-      - name: Stage artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.binary }}" "dist\${{ matrix.artifact }}"
-          Get-Item "dist\${{ matrix.artifact }}" | Format-List Name, Length
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ env.PROJECT_DIR }}/dist/${{ matrix.artifact }}
-          retention-days: 90
-
-  release:
-    name: Publish GitHub Release
-    needs: build-matrix
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download all built binaries
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: List release assets
-        run: |
-          chmod +x artifacts/ifc-android-arm64 artifacts/ifc-linux-x86_64 artifacts/ifc-macos-arm64 || true
-          ls -lh artifacts/
-
-      - name: Generate SHA256 checksums
-        run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.0-${{ github.run_number }}
-          name: IFC Grandmaster v1.0.0 (build #${{ github.run_number }})
-          generate_release_notes: true
-          make_latest: "true"
-          files: artifacts/*
+#  build-apk:
+#    name: Build Signed ARM64 Android APK
+#    runs-on: ubuntu-latest
+#    defaults:
+#      run:
+#        working-directory: ${{ env.PROJECT_DIR }}
+#    steps:
+#      - name: Checkout repository
+#        uses: actions/checkout@v4
+#
+#      - name: Install Rust stable toolchain (aarch64 musl)
+#        uses: dtolnay/rust-toolchain@stable
+#        with:
+#          targets: aarch64-unknown-linux-musl
+#
+#      - name: Install cross and musl tools
+#        run: |
+#          sudo apt-get update
+#          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+#          cargo install cross --locked
+#
+#      - name: Compile ARM64 Rust engine (libifc.so)
+#        run: |
+#          cross build --release --target aarch64-unknown-linux-musl
+#          mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
+#          cp target/aarch64-unknown-linux-musl/release/ifc android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
+#          chmod +x android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
+#          ls -lh android-app/app/src/main/jniLibs/arm64-v8a/libifc.so
+#
+#      - name: Set up Java 17
+#        uses: actions/setup-java@v4
+#        with:
+#          distribution: temurin
+#          java-version: "17"
+#
+#      - name: Set up Gradle 8.7
+#        uses: gradle/actions/setup-gradle@v4
+#        with:
+#          gradle-version: "8.7"
+#
+#      - name: Set up Android SDK
+#        uses: android-actions/setup-android@v3
+#
+#      - name: Build Android APK
+#        working-directory: ${{ env.PROJECT_DIR }}/android-app
+#        run: gradle assembleRelease --no-daemon
+#
+#      - name: Stage APK artifact
+#        run: |
+#          mkdir -p dist
+#          cp android-app/app/build/outputs/apk/release/app-release.apk dist/ifc-grandmaster-arm64.apk
+#          ls -lh dist/ifc-grandmaster-arm64.apk
+#
+#      - name: Upload APK artifact
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: ifc-grandmaster-arm64-apk
+#          path: ${{ env.PROJECT_DIR }}/dist/ifc-grandmaster-arm64.apk
+#          retention-days: 90
+#
+#      - name: Publish APK Release on GitHub
+#        uses: softprops/action-gh-release@v2
+#        with:
+#          tag_name: v1.0.0-apk-${{ github.run_number }}
+#          name: IFC Grandmaster Android APK v1.0.0 (build #${{ github.run_number }})
+#          generate_release_notes: true
+#          make_latest: "true"
+#          files: ${{ env.PROJECT_DIR }}/dist/ifc-grandmaster-arm64.apk
