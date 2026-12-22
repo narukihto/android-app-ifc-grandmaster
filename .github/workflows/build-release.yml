@@ -1,4 +1,4 @@
-name: Benchmark enwik9 (IFC Grandmaster)
+name: Run Verification Suite (IFC Grandmaster)
 
 on:
   push:
@@ -13,8 +13,8 @@ env:
   PROJECT_DIR: "ifc-grandmaster-with-apk (1)/ifc-grandmaster"
 
 jobs:
-  benchmark-enwik9:
-    name: Hutter Prize Official enwik9 Benchmark (1 GB)
+  test:
+    name: Run Verification Suite
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,38 +26,54 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build native release binary (ifc)
-        run: cargo build --release
+      - name: Run cargo test --release
+        run: cargo test --release -- --nocapture
 
-      - name: Download and extract official enwik9 (1 GB)
-        run: |
-          mkdir -p /tmp/hutter
-          URL=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
-          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" "$URL" -o /tmp/hutter/enwik9.zip
-          ls -lh /tmp/hutter/enwik9.zip
-          unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
-          ls -lh /tmp/hutter/enwik9
-
-      - name: Run IFC Grandmaster compression benchmark on enwik9
-        run: |
-          ./target/release/ifc --help || true
-          START_TIME=$(date +%s)
-          if ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
-            echo "Compressed using 'c'"
-          elif ./target/release/ifc encode /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
-            echo "Compressed using 'encode'"
-          elif ./target/release/ifc pack /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
-            echo "Compressed using 'pack'"
-          elif ./target/release/ifc -c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
-            echo "Compressed using '-c'"
-          else
-            echo "Please check --help output above for the exact command"
-            exit 1
-          fi
-          END_TIME=$(date +%s)
-          echo "Time taken: $((END_TIME - START_TIME)) seconds"
-          ls -lh /tmp/hutter/enwik9.ifc
-          ls -l /tmp/hutter/enwik9.ifc
+#  benchmark-enwik9:
+#    name: Hutter Prize Official enwik9 Benchmark (1 GB)
+#    runs-on: ubuntu-latest
+#    defaults:
+#      run:
+#        working-directory: ${{ env.PROJECT_DIR }}
+#    steps:
+#      - name: Checkout repository
+#        uses: actions/checkout@v4
+#
+#      - name: Install Rust stable toolchain
+#        uses: dtolnay/rust-toolchain@stable
+#
+#      - name: Build native release binary (ifc)
+#        run: cargo build --release
+#
+#      - name: Download and extract official enwik9 (1 GB)
+#        run: |
+#          mkdir -p /tmp/hutter
+#          URL=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
+#          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" "$URL" -o /tmp/hutter/enwik9.zip
+#          ls -lh /tmp/hutter/enwik9.zip
+#          unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
+#          ls -lh /tmp/hutter/enwik9
+#
+#      - name: Run IFC Grandmaster compression benchmark on enwik9
+#        run: |
+#          ./target/release/ifc --help || true
+#          START_TIME=$(date +%s)
+#          if ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+#            echo "Compressed using 'c'"
+#          elif ./target/release/ifc encode /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+#            echo "Compressed using 'encode'"
+#          elif ./target/release/ifc pack /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+#            echo "Compressed using 'pack'"
+#          elif ./target/release/ifc -c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+#            echo "Compressed using '-c'"
+#          else
+#            echo "Please check --help output above for the exact command"
+#            exit 1
+#          fi
+#          END_TIME=$(date +%s)
+#          echo "Time taken: $((END_TIME - START_TIME)) seconds"
+#          ls -lh /tmp/hutter/enwik9.ifc
+#          ls -l /tmp/hutter/enwik9.ifc
 
 #  build-apk:
 #    name: Build Signed ARM64 Android APK
