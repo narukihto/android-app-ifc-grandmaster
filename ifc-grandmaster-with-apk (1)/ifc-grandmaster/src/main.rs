@@ -242,7 +242,6 @@ fn is_text_like(data: &[u8]) -> bool {
     (printable as f64) / (sample_len as f64) >= 0.85 && markup >= 8
 }
 
-// Strict collision-free escaping for reserved opcodes AND 0x80..=0xFF
 #[inline]
 fn is_reserved_opcode(b: u8) -> bool {
     ((0x01..=0x1B).contains(&b) && !matches!(b, b'\t' | b'\n' | b'\r')) || b >= 0x80
@@ -1192,10 +1191,10 @@ fn apply_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8
             let tok = &input[start..i];
             if let Some(&wid) = hdr.word_to_id.get(tok) {
                 let (top1, top2) = gate.predict();
-                if top1 == wid {
+                if top1 != u16::MAX && top1 == wid {
                     out.push(ESCAPE_BYTE);
                     out.push(OP_TRIGRAM_TOP1);
-                } else if top2 == wid {
+                } else if top2 != u16::MAX && top2 == wid {
                     out.push(ESCAPE_BYTE);
                     out.push(OP_TRIGRAM_TOP2);
                 } else {
@@ -1231,6 +1230,9 @@ fn revert_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> io::R
             if op == OP_TRIGRAM_TOP1 || op == OP_TRIGRAM_TOP2 {
                 let (top1, top2) = gate.predict();
                 let wid = if op == OP_TRIGRAM_TOP1 { top1 } else { top2 };
+                if wid == u16::MAX {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Unseeded trigram slot"));
+                }
                 let word = hdr.morph_vocab.get(wid as usize).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Bad trigram word_id")
                 })?;
@@ -1580,20 +1582,18 @@ impl Fenwick258 {
         fw
     }
 
-    fn from_scaled(scaled: &[u32; RC_ALPHA]) -> Self {
-        let mut fw = Self {
-            tree: [0; RC_ALPHA + 1],
-            freqs: *scaled,
-            total: RC_SCALE,
-        };
+    fn reset_from_scaled(&mut self, scaled: &[u32; RC_ALPHA]) {
+        self.tree = [0; RC_ALPHA + 1];
+        self.freqs = *scaled;
+        self.total = RC_SCALE;
         for s in 0..RC_ALPHA {
             let mut i = s + 1;
+            let v = scaled[s];
             while i <= RC_ALPHA {
-                fw.tree[i] = fw.tree[i].saturating_add(scaled[s]);
+                self.tree[i] = self.tree[i].saturating_add(v);
                 i += i & (!i + 1);
             }
         }
-        fw
     }
 
     #[inline]
@@ -1647,6 +1647,8 @@ struct ContextMixer4Head {
     order2: Vec<Fenwick258>,
     order6: Vec<Fenwick258>,
     skip512: Vec<Fenwick258>,
+    mixed_fw: Fenwick258,
+    scaled_buf: [u32; RC_ALPHA],
     weights: [i8; 4],
     history: [u8; 520],
     hist_pos: usize,
@@ -1656,9 +1658,11 @@ impl ContextMixer4Head {
     fn new() -> Self {
         Self {
             order1: (0..256).map(|_| Fenwick258::new()).collect(),
-            order2: (0..16_384).map(|_| Fenwick258::new()).collect(),
-            order6: (0..32_768).map(|_| Fenwick258::new()).collect(),
+            order2: (0..4096).map(|_| Fenwick258::new()).collect(),
+            order6: (0..8192).map(|_| Fenwick258::new()).collect(),
             skip512: (0..256).map(|_| Fenwick258::new()).collect(),
+            mixed_fw: Fenwick258::new(),
+            scaled_buf: [1u32; RC_ALPHA],
             weights: [32, 32, 32, 32],
             history: [0u8; 520],
             hist_pos: 0,
@@ -1678,6 +1682,8 @@ impl ContextMixer4Head {
         for f in &mut self.skip512 {
             *f = Fenwick258::new();
         }
+        self.mixed_fw = Fenwick258::new();
+        self.scaled_buf = [1u32; RC_ALPHA];
         self.weights = [32, 32, 32, 32];
         self.history.fill(0);
         self.hist_pos = 0;
@@ -1693,23 +1699,23 @@ impl ContextMixer4Head {
         let b1 = self.prev_byte(1) as usize;
         let b2 = self.prev_byte(2) as usize;
         let o1 = b1;
-        let o2 = ((b2 << 8) | b1) & 0x3FFF;
+        let o2 = ((b2 << 6) | (b1 >> 2)) & 0x0FFF;
         let mut h6 = 0x811C_9DC5u32;
         for k in 1..=6 {
             h6 ^= self.prev_byte(k) as u32;
             h6 = h6.wrapping_mul(0x0100_0193);
         }
-        let o6 = (h6 as usize) & 0x7FFF;
+        let o6 = (h6 as usize) & 0x1FFF;
         let s512 = self.prev_byte(512) as usize;
         (o1, o2, o6, s512)
     }
 
-    fn build_mixed_fenwick(&self) -> Fenwick258 {
+    fn prepare_mixed_fenwick(&mut self) {
         let (o1, o2, o6, s512) = self.ctx_indices();
-        let w0 = (self.weights[0] as i64).max(1);
-        let w1 = (self.weights[1] as i64).max(1);
-        let w2 = (self.weights[2] as i64).max(1);
-        let w3 = (self.weights[3] as i64).max(1);
+        let w0 = ((self.weights[0] as i64) >> 5).max(1);
+        let w1 = ((self.weights[1] as i64) >> 5).max(1);
+        let w2 = ((self.weights[2] as i64) >> 5).max(1);
+        let w3 = ((self.weights[3] as i64) >> 5).max(1);
         let w_sum = (w0 + w1 + w2 + w3).max(1);
 
         let mut freqs = [1u32; RC_ALPHA];
@@ -1725,31 +1731,30 @@ impl ContextMixer4Head {
             acc_freqs += f;
         }
 
-        let mut scaled = [1u32; RC_ALPHA];
         let mut sum = 0u32;
         let avail = (RC_SCALE - (RC_ALPHA as u32)) as u64;
         let denom = (acc_freqs as u64).max(1);
         for s in 0..RC_ALPHA {
             let f = (((freqs[s] as u64) * avail) / denom) as u32 + 1;
-            scaled[s] = f;
+            self.scaled_buf[s] = f;
             sum += f;
         }
         let mut idx = 0usize;
         while sum < RC_SCALE {
-            scaled[idx % RC_ALPHA] += 1;
+            self.scaled_buf[idx % RC_ALPHA] += 1;
             sum += 1;
             idx += 1;
         }
         while sum > RC_SCALE {
             let i = idx % RC_ALPHA;
-            if scaled[i] > 1 {
-                scaled[i] -= 1;
+            if self.scaled_buf[i] > 1 {
+                self.scaled_buf[i] -= 1;
                 sum -= 1;
             }
             idx += 1;
         }
 
-        Fenwick258::from_scaled(&scaled)
+        self.mixed_fw.reset_from_scaled(&self.scaled_buf);
     }
 
     fn update(&mut self, sym: usize) {
@@ -1763,7 +1768,7 @@ impl ContextMixer4Head {
         let avg = (p[0] + p[1] + p[2] + p[3]) >> 2;
         for h in 0..4 {
             let err = (p[h] - avg) >> 8;
-            let next = (self.weights[h] as i32 + err).clamp(1, 127) as i8;
+            let next = (self.weights[h] as i32 + err).clamp(32, 127) as i8;
             self.weights[h] = next;
         }
 
@@ -1790,7 +1795,7 @@ impl ContextMixer4Head {
     }
 }
 
-// Arithmetic/Range Coder 64-bit with exact carry-safe byte renormalization
+// Symmetric Range Coder 64-bit with unified step & carry-safe renormalization
 struct RangeEncoder64 {
     low: u64,
     range: u64,
@@ -1808,7 +1813,7 @@ impl RangeEncoder64 {
 
     #[inline]
     fn encode(&mut self, cum: u32, freq: u32) {
-        let step = self.range / (RC_SCALE as u64);
+        let step = (self.range / (RC_SCALE as u64)).max(1);
         let new_low = self.low.wrapping_add(step * (cum as u64));
         if new_low < self.low {
             let mut i = self.out.len();
@@ -1826,7 +1831,7 @@ impl RangeEncoder64 {
         while self.range < RC_BOTTOM {
             self.out.push((self.low >> 56) as u8);
             self.low <<= 8;
-            self.range <<= 8;
+            self.range = (self.range << 8).max(RC_SCALE as u64);
         }
     }
 
@@ -1875,7 +1880,7 @@ impl<'a> RangeDecoder64<'a> {
 
     #[inline]
     fn update_range(&mut self, cum: u32, freq: u32) {
-        let step = self.range / (RC_SCALE as u64);
+        let step = (self.range / (RC_SCALE as u64)).max(1);
         self.low = self.low.wrapping_add(step * (cum as u64));
         self.range = step * (freq as u64);
         while self.range < RC_BOTTOM {
@@ -1887,7 +1892,7 @@ impl<'a> RangeDecoder64<'a> {
                 0
             };
             self.low <<= 8;
-            self.range <<= 8;
+            self.range = (self.range << 8).max(RC_SCALE as u64);
             self.code = (self.code << 8) | (next_b as u64);
         }
     }
@@ -1898,13 +1903,13 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
     mixer.reset();
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
-        let fw = mixer.build_mixed_fenwick();
+        mixer.prepare_mixed_fenwick();
         let sym = b as usize;
-        enc.encode(fw.prefix_sum(sym), fw.freqs[sym]);
+        enc.encode(mixer.mixed_fw.prefix_sum(sym), mixer.mixed_fw.freqs[sym]);
         mixer.update(sym);
     }
-    let fw = mixer.build_mixed_fenwick();
-    enc.encode(fw.prefix_sum(256), fw.freqs[256]);
+    mixer.prepare_mixed_fenwick();
+    enc.encode(mixer.mixed_fw.prefix_sum(256), mixer.mixed_fw.freqs[256]);
     enc.finish()
 }
 
@@ -1915,8 +1920,8 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     let mut out = Vec::with_capacity(expected_len);
     let mut hit_eof = false;
     for _ in 0..expected_len {
-        let fw = mixer.build_mixed_fenwick();
-        let (sym, cum, freq) = dec.decode_sym_fenwick(&fw);
+        mixer.prepare_mixed_fenwick();
+        let (sym, cum, freq) = dec.decode_sym_fenwick(&mixer.mixed_fw);
         dec.update_range(cum, freq);
         if sym == 256 {
             hit_eof = true;
@@ -2226,8 +2231,8 @@ fn compress_omega_max_chunk(
     global_wiki: Option<&GlobalWikiIndex>,
     sais_sem: &SaisSemaphore,
 ) -> Option<Vec<u8>> {
-    let _ = global_wiki;
-    let (stage1_tag, stage1_data) = if is_text_like(raw) {
+    let wiki_active = global_wiki.is_some();
+    let (stage1_tag, stage1_data) = if is_text_like(raw) || wiki_active {
         (0u8, raw.to_vec())
     } else {
         let ent = shannon_entropy(raw);
