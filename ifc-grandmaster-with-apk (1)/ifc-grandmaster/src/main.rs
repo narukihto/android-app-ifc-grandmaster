@@ -152,7 +152,6 @@ const OMEGA_TABLES: usize = 6;
 const RC_ALPHA: usize = 258;
 const RC_SCALE_BITS: u32 = 14;
 const RC_SCALE: u32 = 1u32 << RC_SCALE_BITS;
-const RC_TOP: u64 = 1u64 << 56;
 const RC_BOTTOM: u64 = 1u64 << 48;
 
 const NUM_ORDERS: usize = 12;
@@ -1797,6 +1796,7 @@ impl ContextMixer4Head {
     }
 }
 
+// Arithmetic/Range Coder 64-bit with exact carry-safe byte renormalization
 struct RangeEncoder64 {
     low: u64,
     range: u64,
@@ -1807,7 +1807,7 @@ impl RangeEncoder64 {
     fn new() -> Self {
         Self {
             low: 0,
-            range: u64::MAX - 1,
+            range: u64::MAX,
             out: Vec::new(),
         }
     }
@@ -1815,8 +1815,21 @@ impl RangeEncoder64 {
     #[inline]
     fn encode(&mut self, cum: u32, freq: u32) {
         let step = self.range / (RC_SCALE as u64);
-        self.low = self.low.wrapping_add(step * (cum as u64));
-        self.range = (step * (freq as u64)).max(1);
+        let new_low = self.low.wrapping_add(step * (cum as u64));
+        if new_low < self.low {
+            // Propagate carry into previously emitted bytes
+            let mut i = self.out.len();
+            while i > 0 {
+                i -= 1;
+                if self.out[i] != 0xFF {
+                    self.out[i] += 1;
+                    break;
+                }
+                self.out[i] = 0;
+            }
+        }
+        self.low = new_low;
+        self.range = step * (freq as u64);
         while self.range < RC_BOTTOM {
             self.out.push((self.low >> 56) as u8);
             self.low <<= 8;
@@ -1852,7 +1865,7 @@ impl<'a> RangeDecoder64<'a> {
         }
         Ok(Self {
             low: 0,
-            range: u64::MAX - 1,
+            range: u64::MAX,
             code,
             buf,
             pos: 8,
@@ -1879,9 +1892,9 @@ impl<'a> RangeDecoder64<'a> {
 
     #[inline]
     fn update_range(&mut self, cum: u32, freq: u32) {
-        let step = (self.range / (RC_SCALE as u64)).max(1);
+        let step = self.range / (RC_SCALE as u64);
         self.low = self.low.wrapping_add(step * (cum as u64));
-        self.range = (step * (freq as u64)).max(1);
+        self.range = step * (freq as u64);
         while self.range < RC_BOTTOM {
             let next_b = if self.pos < self.buf.len() {
                 let v = self.buf[self.pos];
@@ -1929,7 +1942,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
         out.push((sym & 0xFF) as u8);
         mixer.update(sym);
     }
-    if !hit_eof && out.len() < expected_len {
+    if hit_eof || out.len() < expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Truncated APOTHEOSIS range stream",
