@@ -47,13 +47,14 @@ const ULTRA_MODE_BIT: u8 = 0x80;
 const GLOBAL_WIKI_BIT: u8 = 0x40;
 const APOTHEOSIS_BIT: u8 = 0x20;
 
-// Chunking & RAM Caps (strict < 220 MB mobile budget)
-const CHUNK_SIZE_STD: usize = 16 * 1024 * 1024;
+// Chunking & RAM Caps (strict mobile heap budget)
+const CHUNK_SIZE_STD: usize = 8 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
-const BWT_BLOCK_SIZE_STD: usize = 16 * 1024 * 1024;
+const BWT_BLOCK_SIZE_STD: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
-const MAX_CONCURRENT_SAIS_WORKERS: usize = 2;
+const MAX_CONCURRENT_SAIS_WORKERS_STD: usize = 1;
+const MAX_CONCURRENT_SAIS_WORKERS_ULTRA: usize = 2;
 const IO_BUF_SIZE: usize = 256 * 1024;
 const VERIFY_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
@@ -382,7 +383,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// STRICT MOBILE RAM SEMAPHORE (MAX 2 CONCURRENT SA-IS / MIXER WORKERS)
+// STRICT MOBILE RAM SEMAPHORE (1 IN STD, 2 IN ULTRA)
 // ============================================================================
 
 struct SaisSemaphore {
@@ -912,9 +913,6 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             }
             continue;
         }
-
-        // OP_TABLE_TRANSPOSE intentionally disabled: cell trimming/rebuilding is
-        // non-bijective and caused APOTHEOSIS length mismatch on MediaWiki tables.
 
         if let Some(hdr) = header {
             if input[pos..].starts_with(b"[[") {
@@ -1642,6 +1640,27 @@ impl ContextMixer4Head {
             history: [0u8; 520],
             hist_pos: 0,
         }
+    }
+
+    #[allow(dead_code)]
+    fn reset(&mut self) {
+        for f in &mut self.order1 {
+            *f = Fenwick258::new();
+        }
+        for f in &mut self.order2 {
+            *f = Fenwick258::new();
+        }
+        for f in &mut self.order6 {
+            *f = Fenwick258::new();
+        }
+        for f in &mut self.skip512 {
+            *f = Fenwick258::new();
+        }
+        self.mixed_fw = Fenwick258::new();
+        self.scaled_buf = [1u32; RC_ALPHA];
+        self.weights = [32, 32, 32, 32];
+        self.history = [0u8; 520];
+        self.hist_pos = 0;
     }
 
     #[inline]
@@ -3083,7 +3102,9 @@ fn compress_chunk(
         };
     }
     let ent = shannon_entropy(raw);
-    if ent >= HIGH_ENTROPY_THRESHOLD {
+    let text_like = is_text_like(raw) || is_wiki_xml_chunk(raw);
+
+    if ent >= HIGH_ENTROPY_THRESHOLD && text_like {
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -3113,13 +3134,11 @@ fn compress_chunk(
         }
     }
 
-    let text_like = is_text_like(raw) || is_wiki_xml_chunk(raw);
-
     if !text_like {
         let delta = delta_encode(raw);
         let delta_ent = shannon_entropy(&delta);
 
-        if delta_ent + 0.4 < ent {
+        if delta_ent + 0.15 < ent {
             let delta_rans = encode_order1_rans(&delta);
             if delta_rans.len() + 4 < raw.len() {
                 let mut p = Vec::with_capacity(4 + delta_rans.len());
@@ -3158,6 +3177,15 @@ fn compress_chunk(
                 payload: p,
             };
         }
+    }
+
+    if ent >= HIGH_ENTROPY_THRESHOLD {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
     }
 
     if !ultra && ent >= PROBE_ENTROPY_THRESHOLD && raw.len() > PROBE_SAMPLE_LEN * 2 {
@@ -3644,7 +3672,12 @@ fn compress_path(
         comp_total += 8 + ah_bytes.len() as u64;
     }
 
-    let sais_sem = Arc::new(SaisSemaphore::new(MAX_CONCURRENT_SAIS_WORKERS));
+    let max_sais_workers = if ultra {
+        MAX_CONCURRENT_SAIS_WORKERS_ULTRA
+    } else {
+        MAX_CONCURRENT_SAIS_WORKERS_STD
+    };
+    let sais_sem = Arc::new(SaisSemaphore::new(max_sais_workers));
     let chan_cap = 1usize;
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(chan_cap);
     let (res_tx, res_rx) = mpsc::sync_channel::<(usize, CompressedChunk)>(chan_cap);
