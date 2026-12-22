@@ -54,17 +54,20 @@ const BWT_BLOCK_SIZE_STD: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_SAIS_WORKERS_STD: usize = 1;
-const MAX_CONCURRENT_SAIS_WORKERS_ULTRA: usize = 2;
 const IO_BUF_SIZE: usize = 256 * 1024;
 const VERIFY_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
+const HIGH_ENTROPY_THRESHOLD_ULTRA_LARGE: f64 = 7.92;
+const LARGE_BLOCK_THRESHOLD: usize = 256 * 1024;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
-// Apotheosis Index Limits (RAM-bounded for Android)
+// Apotheosis Index Limits
 const APOTHEOSIS_MAX_TITLES: usize = 65_536;
 const APOTHEOSIS_MAX_WORDS: usize = 16_384;
+const APOTHEOSIS_MAX_TITLES_ULTRA: usize = 262_144;
+const APOTHEOSIS_MAX_WORDS_ULTRA: usize = 262_144;
 const GLOBAL_WIKI_MAX_TITLES: usize = 32_768;
 const GLOBAL_WIKI_SCAN_BUF: usize = 1024 * 1024;
 
@@ -383,7 +386,260 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
 }
 
 // ============================================================================
-// STRICT MOBILE RAM SEMAPHORE (1 IN STD, 2 IN ULTRA)
+// SAFE LOSSLESS BASE64 / HEX PREPROCESSOR (ROUND-TRIP VERIFIED)
+// ============================================================================
+
+const B64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64_encode_verified(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= raw.len() {
+        let n = ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8) | (raw[i + 2] as u32);
+        out.push(B64_ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(B64_ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(B64_ALPHABET[((n >> 6) & 63) as usize]);
+        out.push(B64_ALPHABET[(n & 63) as usize]);
+        i += 3;
+    }
+    let rem = raw.len() - i;
+    if rem == 1 {
+        let n = (raw[i] as u32) << 16;
+        out.push(B64_ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(B64_ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(b'=');
+        out.push(b'=');
+    } else if rem == 2 {
+        let n = ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8);
+        out.push(B64_ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(B64_ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(B64_ALPHABET[((n >> 6) & 63) as usize]);
+        out.push(b'=');
+    }
+    out
+}
+
+fn try_decode_base64_verified(tok: &[u8]) -> Option<Vec<u8>> {
+    if tok.len() <= 64 || (tok.len() % 4) != 0 {
+        return None;
+    }
+    let pad = if tok.ends_with(b"==") {
+        2
+    } else if tok.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let body = &tok[..tok.len() - pad];
+    if body.iter().any(|&b| b64_val(b).is_none()) {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(tok.len() / 4 * 3);
+    let mut i = 0;
+    while i + 4 <= body.len() {
+        let a = b64_val(body[i])? as u32;
+        let b = b64_val(body[i + 1])? as u32;
+        let c = b64_val(body[i + 2])? as u32;
+        let d = b64_val(body[i + 3])? as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        raw.push(((n >> 16) & 0xFF) as u8);
+        raw.push(((n >> 8) & 0xFF) as u8);
+        raw.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    if pad == 1 && body.len() >= 3 {
+        let a = b64_val(body[body.len() - 3])? as u32;
+        let b = b64_val(body[body.len() - 2])? as u32;
+        let c = b64_val(body[body.len() - 1])? as u32;
+        let n = (a << 18) | (b << 12) | (c << 6);
+        raw.push(((n >> 16) & 0xFF) as u8);
+        raw.push(((n >> 8) & 0xFF) as u8);
+    } else if pad == 2 && body.len() >= 2 {
+        let a = b64_val(body[body.len() - 2])? as u32;
+        let b = b64_val(body[body.len() - 1])? as u32;
+        let n = (a << 18) | (b << 12);
+        raw.push(((n >> 16) & 0xFF) as u8);
+    }
+    if b64_encode_verified(&raw).as_slice() == tok {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_encode_verified(raw: &[u8], upper: bool) -> Vec<u8> {
+    let digits = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    for &b in raw {
+        out.push(digits[(b >> 4) as usize]);
+        out.push(digits[(b & 0x0F) as usize]);
+    }
+    out
+}
+
+fn try_decode_hex_verified(tok: &[u8]) -> Option<(bool, Vec<u8>)> {
+    if tok.len() <= 64 || (tok.len() % 2) != 0 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(tok.len() / 2);
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut i = 0;
+    while i < tok.len() {
+        let hi = hex_val(tok[i])?;
+        let lo = hex_val(tok[i + 1])?;
+        if tok[i].is_ascii_uppercase() || tok[i + 1].is_ascii_uppercase() {
+            has_upper = true;
+        }
+        if tok[i].is_ascii_lowercase() || tok[i + 1].is_ascii_lowercase() {
+            has_lower = true;
+        }
+        raw.push((hi << 4) | lo);
+        i += 2;
+    }
+    let upper = has_upper && !has_lower;
+    if hex_encode_verified(&raw, upper).as_slice() == tok {
+        Some((upper, raw))
+    } else {
+        None
+    }
+}
+
+/// يكتشف سلاسل Base64 و Hex الأطول من 64 حرفاً ويحولها إلى بايتات خام مع تحقق Round-Trip إجباري.
+fn transform_encoded_runs(input: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+            let start = i;
+            while i < input.len()
+                && (input[i].is_ascii_alphanumeric() || matches!(input[i], b'+' | b'/' | b'='))
+            {
+                i += 1;
+            }
+            let tok = &input[start..i];
+            if tok.len() > 64 {
+                if let Some((upper, raw)) = try_decode_hex_verified(tok) {
+                    out.push(ESCAPE_BYTE);
+                    out.push(0x1E);
+                    out.push(if upper { 1 } else { 0 });
+                    push_varint(&mut out, raw.len() as u64);
+                    out.extend_from_slice(&raw);
+                    changed = true;
+                    continue;
+                }
+                if let Some(raw) = try_decode_base64_verified(tok) {
+                    out.push(ESCAPE_BYTE);
+                    out.push(0x1D);
+                    push_varint(&mut out, tok.len() as u64);
+                    push_varint(&mut out, raw.len() as u64);
+                    out.extend_from_slice(&raw);
+                    changed = true;
+                    continue;
+                }
+            }
+            for &ch in tok {
+                if ch == ESCAPE_BYTE {
+                    out.push(ESCAPE_BYTE);
+                    out.push(ESCAPE_BYTE);
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            if b == ESCAPE_BYTE {
+                out.push(ESCAPE_BYTE);
+                out.push(ESCAPE_BYTE);
+            } else {
+                out.push(b);
+            }
+            i += 1;
+        }
+    }
+    (out, changed)
+}
+
+fn restore_encoded_runs(input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if b != ESCAPE_BYTE {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= input.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated codec run esc"));
+        }
+        let op = input[i];
+        i += 1;
+        match op {
+            0x1D => {
+                let orig_len = read_varint(input, &mut i)? as usize;
+                let raw_len = read_varint(input, &mut i)? as usize;
+                if i + raw_len > input.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated b64 run"));
+                }
+                let enc = b64_encode_verified(&input[i..i + raw_len]);
+                if enc.len() != orig_len {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "b64 roundtrip len"));
+                }
+                out.extend_from_slice(&enc);
+                i += raw_len;
+            }
+            0x1E => {
+                if i >= input.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated hex hdr"));
+                }
+                let upper = input[i] != 0;
+                i += 1;
+                let raw_len = read_varint(input, &mut i)? as usize;
+                if i + raw_len > input.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated hex run"));
+                }
+                out.extend_from_slice(&hex_encode_verified(&input[i..i + raw_len], upper));
+                i += raw_len;
+            }
+            _ => {
+                out.push(ESCAPE_BYTE);
+                out.push(op);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// SA-IS SEMAPHORE (RELEASED AFTER BWT, FULL THREADS IN --ultra)
 // ============================================================================
 
 struct SaisSemaphore {
@@ -424,7 +680,7 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// STAGE 1: APOTHEOSIS HEADER (64K FRONT-CODED TITLES + 16K MORPH VQ-WRT)
+// STAGE 1: APOTHEOSIS HEADER (FRONT-CODED TITLES + MORPH VQ-WRT)
 // ============================================================================
 
 #[derive(Clone)]
@@ -437,11 +693,11 @@ struct ApotheosisHeader {
 
 impl ApotheosisHeader {
     fn build(titles: Vec<Vec<u8>>, morph_vocab: Vec<Vec<u8>>) -> Self {
-        let mut title_to_id = HashMap::with_capacity(titles.len().min(APOTHEOSIS_MAX_TITLES) * 2);
+        let mut title_to_id = HashMap::with_capacity(titles.len().min(APOTHEOSIS_MAX_TITLES_ULTRA) * 2);
         for (i, t) in titles.iter().enumerate() {
             title_to_id.entry(t.clone()).or_insert(i as u32);
         }
-        let mut word_to_id = HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_MAX_WORDS) * 2);
+        let mut word_to_id = HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_MAX_WORDS_ULTRA) * 2);
         for (i, w) in morph_vocab.iter().enumerate() {
             word_to_id.entry(w.clone()).or_insert(i as u16);
         }
@@ -496,7 +752,7 @@ impl ApotheosisHeader {
         }
         let mut off = 4usize;
         let t_count = read_varint(body, &mut off)? as usize;
-        if t_count > APOTHEOSIS_MAX_TITLES * 2 {
+        if t_count > APOTHEOSIS_MAX_TITLES_ULTRA * 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Title count overflow"));
         }
         let mut titles = Vec::with_capacity(t_count);
@@ -515,7 +771,7 @@ impl ApotheosisHeader {
             titles.push(cur);
         }
         let w_count = read_varint(body, &mut off)? as usize;
-        if w_count > APOTHEOSIS_MAX_WORDS * 2 {
+        if w_count > APOTHEOSIS_MAX_WORDS_ULTRA * 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Morph vocab overflow"));
         }
         let mut morph_vocab = Vec::with_capacity(w_count);
@@ -554,10 +810,25 @@ fn split_morphological_tokens<'a>(tok: &'a [u8], out: &mut Vec<&'a [u8]>) {
     }
 }
 
-fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<ApotheosisHeader>> {
+fn scan_apotheosis_header(
+    path: &Path,
+    file_size: u64,
+    ultra: bool,
+) -> io::Result<Option<ApotheosisHeader>> {
     if file_size < 1024 * 1024 {
         return Ok(None);
     }
+    let max_titles = if ultra {
+        APOTHEOSIS_MAX_TITLES_ULTRA
+    } else {
+        APOTHEOSIS_MAX_TITLES
+    };
+    let max_words = if ultra {
+        APOTHEOSIS_MAX_WORDS_ULTRA
+    } else {
+        APOTHEOSIS_MAX_WORDS
+    };
+
     let mut reader = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
     let mut probe = vec![0u8; 64 * 1024];
     let pn = reader.read(&mut probe)?;
@@ -566,9 +837,9 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
     }
 
     let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
-    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_TITLES);
-    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
-    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(APOTHEOSIS_MAX_WORDS);
+    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(max_titles.min(65_536));
+    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(max_words.min(65_536));
+    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(max_words.min(65_536));
 
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
     let mut carry: Vec<u8> = Vec::with_capacity(16_384);
@@ -586,8 +857,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
             if let Some(end) = find_subslice(&carry, b"</title>", after) {
                 let title = &carry[after..end];
                 if !title.is_empty() && title.len() <= 256 {
-                    if title_freq.len() < APOTHEOSIS_MAX_TITLES * 2 || title_freq.contains_key(title)
-                    {
+                    if title_freq.len() < max_titles * 2 || title_freq.contains_key(title) {
                         *title_freq.entry(title.to_vec()).or_insert(0) += 1;
                     }
                 }
@@ -613,7 +883,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
                         let h = fnv1a_64(p);
                         let ctx = h ^ prev_tok_h.rotate_left(13);
                         prev_tok_h = h;
-                        if word_freq.len() < APOTHEOSIS_MAX_WORDS * 2 || word_freq.contains_key(*p) {
+                        if word_freq.len() < max_words * 2 || word_freq.contains_key(*p) {
                             *word_freq.entry(p.to_vec()).or_insert(0) += 1;
                             let sh = word_simhash.entry(p.to_vec()).or_insert(0);
                             *sh ^= ctx;
@@ -637,7 +907,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
 
     let mut ranked_titles: Vec<(Vec<u8>, u32)> = title_freq.into_iter().collect();
     ranked_titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked_titles.truncate(APOTHEOSIS_MAX_TITLES);
+    ranked_titles.truncate(max_titles);
     let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
     titles.sort_unstable();
 
@@ -650,7 +920,7 @@ fn scan_apotheosis_header(path: &Path, file_size: u64) -> io::Result<Option<Apot
         })
         .collect();
     ranked_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-    ranked_words.truncate(APOTHEOSIS_MAX_WORDS);
+    ranked_words.truncate(max_words);
     ranked_words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let morph_vocab: Vec<Vec<u8>> = ranked_words.into_iter().map(|(_, _, w)| w).collect();
 
@@ -1398,11 +1668,14 @@ fn build_sentinel_sa(input: &[u8]) -> Vec<usize> {
     sais_u32(&s, 257)
 }
 
-fn bwt_encode(input: &[u8]) -> (Vec<u8>, u32) {
+fn bwt_encode(input: &[u8], sais_sem: &SaisSemaphore) -> (Vec<u8>, u32) {
     if input.len() <= 1 {
         return (input.to_vec(), 0);
     }
-    let sa = build_sentinel_sa(input);
+    let sa = {
+        let _permit = sais_sem.acquire();
+        build_sentinel_sa(input)
+    };
     let mut out = Vec::with_capacity(input.len());
     let mut primary_idx = 0u32;
     for (row, &pos) in sa.iter().enumerate() {
@@ -1620,6 +1893,10 @@ struct ContextMixer4Head {
     order2: Vec<Fenwick258>,
     order6: Vec<Fenwick258>,
     skip512: Vec<Fenwick258>,
+    o1_mask: usize,
+    o2_mask: usize,
+    o6_mask: usize,
+    s512_mask: usize,
     mixed_fw: Fenwick258,
     scaled_buf: [u32; RC_ALPHA],
     weights: [i8; 4],
@@ -1628,39 +1905,27 @@ struct ContextMixer4Head {
 }
 
 impl ContextMixer4Head {
-    fn new() -> Self {
+    fn new(ultra: bool) -> Self {
+        let mult = if ultra { 4 } else { 1 };
+        let o1_slots = MIXER_O1_SLOTS * mult;
+        let o2_slots = MIXER_O2_SLOTS * mult;
+        let o6_slots = MIXER_O6_SLOTS * mult;
+        let s512_slots = MIXER_SKIP512_SLOTS * mult;
         Self {
-            order1: (0..MIXER_O1_SLOTS).map(|_| Fenwick258::new()).collect(),
-            order2: (0..MIXER_O2_SLOTS).map(|_| Fenwick258::new()).collect(),
-            order6: (0..MIXER_O6_SLOTS).map(|_| Fenwick258::new()).collect(),
-            skip512: (0..MIXER_SKIP512_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order1: (0..o1_slots).map(|_| Fenwick258::new()).collect(),
+            order2: (0..o2_slots).map(|_| Fenwick258::new()).collect(),
+            order6: (0..o6_slots).map(|_| Fenwick258::new()).collect(),
+            skip512: (0..s512_slots).map(|_| Fenwick258::new()).collect(),
+            o1_mask: o1_slots - 1,
+            o2_mask: o2_slots - 1,
+            o6_mask: o6_slots - 1,
+            s512_mask: s512_slots - 1,
             mixed_fw: Fenwick258::new(),
             scaled_buf: [1u32; RC_ALPHA],
             weights: [32, 32, 32, 32],
             history: [0u8; 520],
             hist_pos: 0,
         }
-    }
-
-    #[allow(dead_code)]
-    fn reset(&mut self) {
-        for f in &mut self.order1 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order2 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order6 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.skip512 {
-            *f = Fenwick258::new();
-        }
-        self.mixed_fw = Fenwick258::new();
-        self.scaled_buf = [1u32; RC_ALPHA];
-        self.weights = [32, 32, 32, 32];
-        self.history = [0u8; 520];
-        self.hist_pos = 0;
     }
 
     #[inline]
@@ -1672,15 +1937,15 @@ impl ContextMixer4Head {
     fn ctx_indices(&self) -> (usize, usize, usize, usize) {
         let b1 = self.prev_byte(1) as usize;
         let b2 = self.prev_byte(2) as usize;
-        let o1 = b1 % MIXER_O1_SLOTS;
-        let o2 = ((b2 << 8) | b1) & (MIXER_O2_SLOTS - 1);
+        let o1 = b1 & self.o1_mask;
+        let o2 = ((b2 << 8) | b1) & self.o2_mask;
         let mut h6 = 0x811C_9DC5u32;
         for k in 1..=6 {
             h6 ^= self.prev_byte(k) as u32;
             h6 = h6.wrapping_mul(0x0100_0193);
         }
-        let o6 = (h6 as usize) & (MIXER_O6_SLOTS - 1);
-        let s512 = (self.prev_byte(512) as usize) % MIXER_SKIP512_SLOTS;
+        let o6 = (h6 as usize) & self.o6_mask;
+        let s512 = (self.prev_byte(512) as usize) & self.s512_mask;
         (o1, o2, o6, s512)
     }
 
@@ -1871,8 +2136,8 @@ impl<'a> RangeDecoder64<'a> {
     }
 }
 
-fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
-    let mut mixer = ContextMixer4Head::new();
+fn apotheosis_range_encode_bwt(bwt_col: &[u8], ultra: bool) -> Vec<u8> {
+    let mut mixer = ContextMixer4Head::new(ultra);
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
         mixer.prepare_mixed_fenwick();
@@ -1886,8 +2151,12 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
     enc.finish()
 }
 
-fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-    let mut mixer = ContextMixer4Head::new();
+fn apotheosis_range_decode_bwt(
+    payload: &[u8],
+    expected_len: usize,
+    ultra: bool,
+) -> io::Result<Vec<u8>> {
+    let mut mixer = ContextMixer4Head::new(ultra);
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
     let mut hit_eof = false;
@@ -1912,15 +2181,25 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn compress_apotheosis_chunk(raw: &[u8], header: Option<&ApotheosisHeader>) -> Option<Vec<u8>> {
-    let (reordered, perm) = reorder_pages_in_chunk(raw);
+fn compress_apotheosis_chunk(
+    raw: &[u8],
+    header: Option<&ApotheosisHeader>,
+    sais_sem: &SaisSemaphore,
+    ultra: bool,
+) -> Option<Vec<u8>> {
+    let (pre_buf, codec_runs_applied) = if ultra && raw.len() > 64 {
+        transform_encoded_runs(raw)
+    } else {
+        (raw.to_vec(), false)
+    };
+    let (reordered, perm) = reorder_pages_in_chunk(&pre_buf);
     let folded = apotheosis_fold(&reordered, header);
     drop(reordered);
     let gated = apply_trigram_gate(&folded, header);
     drop(folded);
 
     let gated_len = gated.len() as u32;
-    let (bwt_col, primary_idx) = bwt_encode(&gated);
+    let (bwt_col, primary_idx) = bwt_encode(&gated, sais_sem);
     drop(gated);
 
     let rle = mtf_rle0_encode(&bwt_col);
@@ -1932,12 +2211,19 @@ fn compress_apotheosis_chunk(raw: &[u8], header: Option<&ApotheosisHeader>) -> O
     drop(rle);
 
     let rle_byte_len = rle_bytes.len() as u32;
-    let coded = apotheosis_range_encode_bwt(&rle_bytes);
+    let coded = apotheosis_range_encode_bwt(&rle_bytes, ultra);
     drop(rle_bytes);
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
-    let mut out = Vec::with_capacity(17 + perm_bytes + coded.len());
-    out.push(if perm.is_some() { 1u8 } else { 0u8 });
+    let mut out = Vec::with_capacity(18 + perm_bytes + coded.len());
+    let mut meta_flags = if perm.is_some() { 1u8 } else { 0u8 };
+    if codec_runs_applied {
+        meta_flags |= 0x02;
+    }
+    if ultra {
+        meta_flags |= 0x04;
+    }
+    out.push(meta_flags);
     out.extend_from_slice(&gated_len.to_le_bytes());
     out.extend_from_slice(&primary_idx.to_le_bytes());
 
@@ -1964,7 +2250,10 @@ fn decompress_apotheosis_chunk(
             "Short APOTHEOSIS hdr",
         ));
     }
-    let has_perm = payload[0] != 0;
+    let meta_flags = payload[0];
+    let has_perm = (meta_flags & 0x01) != 0;
+    let codec_runs_applied = (meta_flags & 0x02) != 0;
+    let ultra_mixer = (meta_flags & 0x04) != 0;
     let gated_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let mut off = 9usize;
@@ -2026,7 +2315,8 @@ fn decompress_apotheosis_chunk(
         ));
     }
 
-    let mut rle_bytes = apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
+    let mut rle_bytes =
+        apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, ultra_mixer)?;
     if rle_bytes.len() < rle_byte_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2043,10 +2333,15 @@ fn decompress_apotheosis_chunk(
     let gated = bwt_decode(&bwt_col, primary_idx)?;
     let folded = revert_trigram_gate(&gated, header)?;
     let reordered = apotheosis_unfold(&folded, header)?;
-    let restored = if let Some(p) = perm {
+    let pre_restored = if let Some(p) = perm {
         restore_pages_order(&reordered, &p)?
     } else {
         reordered
+    };
+    let restored = if codec_runs_applied {
+        restore_encoded_runs(&pre_restored)?
+    } else {
+        pre_restored
     };
     if restored.len() != orig_len {
         return Err(io::Error::new(
@@ -2114,7 +2409,11 @@ fn omega_rans_decode(payload: &[u8]) -> io::Result<Vec<u16>> {
     multi_table_rans_decode_with_max(payload, OMEGA_TABLES)
 }
 
-fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize) -> Vec<u8> {
+fn encode_bwt_mtf_rle0_rans(
+    data: &[u8],
+    bwt_block_size: usize,
+    sais_sem: &SaisSemaphore,
+) -> Vec<u8> {
     let num_blocks = (data.len() + bwt_block_size - 1) / bwt_block_size.max(1);
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -2125,7 +2424,7 @@ fn encode_bwt_mtf_rle0_rans(data: &[u8], bwt_block_size: usize) -> Vec<u8> {
             ((b_idx + 1) * bwt_block_size).min(data.len()),
         );
         let block = &data[s..e];
-        let (bwt_col, primary_idx) = bwt_encode(block);
+        let (bwt_col, primary_idx) = bwt_encode(block, sais_sem);
         let rle = mtf_rle0_encode(&bwt_col);
         drop(bwt_col);
         let coded = omega_rans_encode(&rle);
@@ -2189,7 +2488,11 @@ fn decode_bwt_mtf_rle0_rans(payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn compress_omega_max_chunk(raw: &[u8], global_wiki: Option<&GlobalWikiIndex>) -> Option<Vec<u8>> {
+fn compress_omega_max_chunk(
+    raw: &[u8],
+    global_wiki: Option<&GlobalWikiIndex>,
+    sais_sem: &SaisSemaphore,
+) -> Option<Vec<u8>> {
     let wiki_active = global_wiki.is_some();
     let (stage1_tag, stage1_data) = if is_text_like(raw) || wiki_active {
         (0u8, raw.to_vec())
@@ -2202,7 +2505,7 @@ fn compress_omega_max_chunk(raw: &[u8], global_wiki: Option<&GlobalWikiIndex>) -
             (0u8, raw.to_vec())
         }
     };
-    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD);
+    let encoded = encode_bwt_mtf_rle0_rans(&stage1_data, BWT_BLOCK_SIZE_STD, sais_sem);
     drop(stage1_data);
     let mut out = Vec::with_capacity(5 + encoded.len());
     out.push(stage1_tag);
@@ -3082,6 +3385,14 @@ struct CompressedChunk {
     payload: Vec<u8>,
 }
 
+fn effective_entropy_threshold(raw_len: usize, ultra: bool) -> f64 {
+    if ultra && raw_len > LARGE_BLOCK_THRESHOLD {
+        HIGH_ENTROPY_THRESHOLD_ULTRA_LARGE
+    } else {
+        HIGH_ENTROPY_THRESHOLD
+    }
+}
+
 fn compress_chunk(
     raw: &[u8],
     lz: &mut FastLzMatcher,
@@ -3102,9 +3413,10 @@ fn compress_chunk(
         };
     }
     let ent = shannon_entropy(raw);
+    let ent_limit = effective_entropy_threshold(raw.len(), ultra);
     let text_like = is_text_like(raw) || is_wiki_xml_chunk(raw);
 
-    if ent >= HIGH_ENTROPY_THRESHOLD && text_like {
+    if ent >= ent_limit && text_like {
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -3112,8 +3424,6 @@ fn compress_chunk(
             payload: raw.to_vec(),
         };
     }
-
-    let _permit = sais_sem.acquire();
 
     if let Some(unwrapped) = deflate_codec::unwrap_zlib_chunk(raw) {
         let coded = encode_hybrid_fast_payload(&lz.compress_lz77(&unwrapped));
@@ -3179,7 +3489,7 @@ fn compress_chunk(
         }
     }
 
-    if ent >= HIGH_ENTROPY_THRESHOLD {
+    if ent >= ent_limit {
         return CompressedChunk {
             flags: FLAG_STORE,
             orig_len,
@@ -3204,9 +3514,9 @@ fn compress_chunk(
         }
     }
 
-    if text_like {
+    if text_like || ultra {
         if ultra || apotheosis_hdr.is_some() {
-            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr) {
+            if let Some(payload) = compress_apotheosis_chunk(raw, apotheosis_hdr, sais_sem, ultra) {
                 return CompressedChunk {
                     flags: FLAG_APOTHEOSIS,
                     orig_len,
@@ -3215,7 +3525,7 @@ fn compress_chunk(
                 };
             }
         }
-        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki) {
+        if let Some(payload) = compress_omega_max_chunk(raw, global_wiki, sais_sem) {
             return CompressedChunk {
                 flags: FLAG_OMEGA_MAX,
                 orig_len,
@@ -3640,7 +3950,7 @@ fn compress_path(
     };
 
     let apotheosis_hdr = if mode == MODE_SINGLE_FILE {
-        scan_apotheosis_header(input, expected_total)?
+        scan_apotheosis_header(input, expected_total, ultra)?
     } else {
         None
     };
@@ -3673,12 +3983,12 @@ fn compress_path(
     }
 
     let max_sais_workers = if ultra {
-        MAX_CONCURRENT_SAIS_WORKERS_ULTRA
+        num_threads
     } else {
         MAX_CONCURRENT_SAIS_WORKERS_STD
     };
     let sais_sem = Arc::new(SaisSemaphore::new(max_sais_workers));
-    let chan_cap = 1usize;
+    let chan_cap = if ultra { num_threads * 2 } else { 1 };
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(chan_cap);
     let (res_tx, res_rx) = mpsc::sync_channel::<(usize, CompressedChunk)>(chan_cap);
     let shared_rx = Arc::new(Mutex::new(job_rx));
@@ -3714,9 +4024,11 @@ fn compress_path(
             stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), chunk_cap, job_tx)
         });
         let (mut next_seq, mut reorder, mut count) = (0usize, BTreeMap::new(), 0usize);
+        let mut flag_counts: BTreeMap<u8, usize> = BTreeMap::new();
         while let Ok((seq, chunk)) = res_rx.recv() {
             reorder.insert(seq, chunk);
             while let Some(c) = reorder.remove(&next_seq) {
+                *flag_counts.entry(c.flags).or_insert(0) += 1;
                 out_file.write_all(&[c.flags])?;
                 out_file.write_all(&c.orig_len.to_le_bytes())?;
                 out_file.write_all(&(c.payload.len() as u32).to_le_bytes())?;
@@ -3726,6 +4038,14 @@ fn compress_path(
                 next_seq += 1;
                 count += 1;
             }
+        }
+        if ultra && !flag_counts.is_empty() {
+            let summary = flag_counts
+                .iter()
+                .map(|(f, n)| format!("flag{}={}", f, n))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!("[ULTRA stats] chunks={} ({})", count, summary);
         }
         Ok::<_, io::Error>((prod.join().unwrap()?, count))
     })?;
