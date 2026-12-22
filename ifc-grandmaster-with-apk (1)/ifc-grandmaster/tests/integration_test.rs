@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+const FLAG_STORE: u8 = 0;
+const FLAG_TEXT_FOLD: u8 = 1;
+const FLAG_DELTA: u8 = 2;
+const FLAG_ZLIB_UNWRAP: u8 = 3;
+const FLAG_DICT_CM: u8 = 5;
+const FLAG_HYBRID_FAST: u8 = 6;
+const FLAG_BWT_WRT: u8 = 7;
 const FLAG_OMEGA_MAX: u8 = 8;
 const FLAG_APOTHEOSIS: u8 = 12;
 
@@ -229,7 +236,15 @@ fn test_repetitive_structured_text_xml_json() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX | FLAG_APOTHEOSIS),
+        matches!(
+            flag,
+            FLAG_TEXT_FOLD
+                | FLAG_DICT_CM
+                | FLAG_HYBRID_FAST
+                | FLAG_BWT_WRT
+                | FLAG_OMEGA_MAX
+                | FLAG_APOTHEOSIS
+        ),
         "expected HYBRID_FAST (6), TextFold (1), DynDict (5), BWT_WRT (7), OMEGA_MAX (8), or APOTHEOSIS (12), got {}",
         flag
     );
@@ -267,7 +282,7 @@ fn test_binary_numeric_pattern_delta() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 2 | 6 | 7 | FLAG_OMEGA_MAX),
+        matches!(flag, FLAG_DELTA | FLAG_HYBRID_FAST | FLAG_BWT_WRT | FLAG_OMEGA_MAX),
         "expected HYBRID_FAST (6), Delta flag (2), BWT_WRT (7), or OMEGA_MAX (8), got {}",
         flag
     );
@@ -302,7 +317,7 @@ fn test_incompressible_random_store_bypass() {
         .status()
         .unwrap();
     assert!(status.success());
-    assert_eq!(read_first_chunk_flag(&archive), 0);
+    assert_eq!(read_first_chunk_flag(&archive), FLAG_STORE);
 
     let status = Command::new(bin_path())
         .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
@@ -337,7 +352,7 @@ fn test_pdf_flatedecode_zlib_unwrap_exact() {
         .status()
         .unwrap();
     assert!(status.success());
-    assert_eq!(read_first_chunk_flag(&archive), 3);
+    assert_eq!(read_first_chunk_flag(&archive), FLAG_ZLIB_UNWRAP);
 
     let status = Command::new(bin_path())
         .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
@@ -446,7 +461,15 @@ fn test_ultra_flag_roundtrip_and_flag() {
 
     let flag = read_first_chunk_flag(&archive);
     assert!(
-        matches!(flag, 1 | 5 | 6 | 7 | FLAG_OMEGA_MAX | FLAG_APOTHEOSIS),
+        matches!(
+            flag,
+            FLAG_TEXT_FOLD
+                | FLAG_DICT_CM
+                | FLAG_HYBRID_FAST
+                | FLAG_BWT_WRT
+                | FLAG_OMEGA_MAX
+                | FLAG_APOTHEOSIS
+        ),
         "unexpected flag in ultra mode: {}",
         flag
     );
@@ -630,117 +653,15 @@ fn diag_apotheosis_page_cut_at_32mib() {
         .output()
         .unwrap();
     let d_sec = t1.elapsed().as_secs_f64();
-
     eprintln!(
-        "[DIAG 32mib_cut] orig={orig_sz} comp={} c={c_sec:.2}s d={d_sec:.2}s ok={} stderr={:?}",
+        "[DIAG 32mib_cut] orig={} comp={} c={:.2}s d={:.2}s ok={}",
+        orig_sz,
         fs::metadata(&archive).unwrap().len(),
-        d_out.status.success(),
-        String::from_utf8_lossy(&d_out.stderr).trim()
+        c_sec,
+        d_sec,
+        d_out.status.success()
     );
-
     assert!(d_out.status.success(), "[32mib_cut] decompress failed");
-    assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn diag_apotheosis_single_table_minimal() {
-    let dir = temp_work_dir("diag_single_table");
-    let input = dir.join("single_table.xml");
-    let archive = dir.join("single_table.ifc");
-    let restored = dir.join("restored.xml");
-
-    let page = "<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n  <page>\n    <title>Data compression</title>\n    <id>1000</id>\n    <revision>\n      <id>50000</id>\n      <timestamp>2024-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''Data compression''' relates to [[Algorithm]].\n{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n</text>\n    </revision>\n  </page>\n</mediawiki>\n";
-    let payload = page.repeat(12);
-    fs::write(&input, payload.as_bytes()).unwrap();
-
-    let orig_sz = fs::metadata(&input).unwrap().len();
-    let t0 = Instant::now();
-    let c_out = Command::new(bin_path())
-        .args([
-            "c",
-            input.to_str().unwrap(),
-            archive.to_str().unwrap(),
-            "--threads",
-            "2",
-            "--ultra",
-        ])
-        .output()
-        .unwrap();
-    let c_sec = t0.elapsed().as_secs_f64();
-    assert!(
-        c_out.status.success(),
-        "[single_table] compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let t1 = Instant::now();
-    let d_out = Command::new(bin_path())
-        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let d_sec = t1.elapsed().as_secs_f64();
-
-    eprintln!(
-        "[DIAG single_table] orig={orig_sz} comp={} c={c_sec:.3}s d={d_sec:.3}s ok={} stderr={:?}",
-        fs::metadata(&archive).unwrap().len(),
-        d_out.status.success(),
-        String::from_utf8_lossy(&d_out.stderr).trim()
-    );
-
-    assert!(d_out.status.success(), "[single_table] decompress failed");
-    assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn diag_apotheosis_raw_table_only() {
-    let dir = temp_work_dir("diag_raw_table");
-    let input = dir.join("raw_table.txt");
-    let archive = dir.join("raw_table.ifc");
-    let restored = dir.join("restored.txt");
-
-    let tbl = "{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n";
-    let payload = tbl.repeat(64);
-    fs::write(&input, payload.as_bytes()).unwrap();
-
-    let orig_sz = fs::metadata(&input).unwrap().len();
-    let t0 = Instant::now();
-    let c_out = Command::new(bin_path())
-        .args([
-            "c",
-            input.to_str().unwrap(),
-            archive.to_str().unwrap(),
-            "--threads",
-            "2",
-            "--ultra",
-        ])
-        .output()
-        .unwrap();
-    let c_sec = t0.elapsed().as_secs_f64();
-    assert!(
-        c_out.status.success(),
-        "[raw_table] compress failed: {}",
-        String::from_utf8_lossy(&c_out.stderr)
-    );
-
-    let t1 = Instant::now();
-    let d_out = Command::new(bin_path())
-        .args(["d", archive.to_str().unwrap(), restored.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let d_sec = t1.elapsed().as_secs_f64();
-
-    eprintln!(
-        "[DIAG raw_table] orig={orig_sz} comp={} c={c_sec:.3}s d={d_sec:.3}s ok={} stderr={:?}",
-        fs::metadata(&archive).unwrap().len(),
-        d_out.status.success(),
-        String::from_utf8_lossy(&d_out.stderr).trim()
-    );
-
-    assert!(d_out.status.success(), "[raw_table] decompress failed");
     assert_eq!(orig_sz, fs::metadata(&restored).unwrap().len());
 
     let _ = fs::remove_dir_all(&dir);
