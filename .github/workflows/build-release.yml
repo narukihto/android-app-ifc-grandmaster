@@ -40,8 +40,24 @@ jobs:
 
       - name: Run IFC Grandmaster compression benchmark on enwik9
         run: |
-          ./target/release/ifc /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc || ./target/release/ifc compress /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc
+          ./target/release/ifc --help || true
+          START_TIME=$(date +%s)
+          if ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+            echo "Compressed using 'c'"
+          elif ./target/release/ifc encode /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+            echo "Compressed using 'encode'"
+          elif ./target/release/ifc pack /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+            echo "Compressed using 'pack'"
+          elif ./target/release/ifc -c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc; then
+            echo "Compressed using '-c'"
+          else
+            echo "Please check --help output above for the exact command"
+            exit 1
+          fi
+          END_TIME=$(date +%s)
+          echo "Time taken: $((END_TIME - START_TIME)) seconds"
           ls -lh /tmp/hutter/enwik9.ifc
+          ls -l /tmp/hutter/enwik9.ifc
 
 #  build-apk:
 #    name: Build Signed ARM64 Android APK
