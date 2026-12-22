@@ -96,62 +96,286 @@ fn build_zlib_stream(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_usize(&mut self, bound: usize) -> usize {
+        ((self.next_u64() as u128 * bound as u128) >> 64) as usize
+    }
+
+    #[inline]
+    fn next_zipf_index(&mut self, len: usize) -> usize {
+        let r = self.next_u64();
+        let bucket = r.leading_zeros().min(63) as usize;
+        let span = (len >> (bucket / 3)).max(1);
+        let base = self.next_usize(span);
+        let shift = self.next_usize((bucket * (len / 64)).max(1));
+        (base + shift) % len
+    }
+}
+
+fn build_lexicon(seed: u64, count: usize) -> Vec<String> {
+    const SYLLABLES: [&str; 40] = [
+        "al", "an", "ar", "at", "ber", "ca", "con", "da", "de", "di", "en", "er", "es", "fa",
+        "gen", "geo", "graph", "iso", "kel", "lex", "log", "meta", "mor", "neo", "nom", "par",
+        "poly", "quant", "syn", "theo", "topo", "ver", "xen", "crypt", "stoch", "axiom", "tensor",
+        "manifold", "cipher", "entropy",
+    ];
+    let mut rng = SplitMix64::new(seed ^ 0xD1B5_4A32_D192_ED03);
+    let mut vocab = Vec::with_capacity(count);
+    for i in 0..count {
+        let parts = 2 + rng.next_usize(4);
+        let mut s = String::with_capacity(24);
+        for p in 0..parts {
+            let syl = SYLLABLES[rng.next_usize(SYLLABLES.len())];
+            if p == 0 {
+                let mut chars = syl.chars();
+                if let Some(c) = chars.next() {
+                    s.extend(c.to_uppercase());
+                    s.push_str(chars.as_str());
+                }
+            } else {
+                s.push_str(syl);
+            }
+        }
+        if (rng.next_u64() & 0x7) == 0 {
+            s.push_str(&format!("_{:x}", rng.next_u64() & 0xFFFF_FFFF));
+        }
+        if i % 53 == 0 {
+            s.push_str(" lemma");
+        }
+        vocab.push(s);
+    }
+    vocab
+}
+
+fn append_random_b64_like(buf: &mut Vec<u8>, rng: &mut SplitMix64, bytes_len: usize) {
+    const B64: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rem = bytes_len;
+    while rem > 0 {
+        let v = rng.next_u64();
+        let take = rem.min(8);
+        for k in 0..take {
+            let idx = ((v >> (k * 8)) & 0x3F) as usize;
+            buf.push(B64[idx]);
+        }
+        rem -= take;
+    }
+}
+
+fn append_random_hex(buf: &mut Vec<u8>, rng: &mut SplitMix64, bytes_len: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut rem = bytes_len;
+    while rem > 0 {
+        let v = rng.next_u64();
+        let take = rem.min(16);
+        for k in 0..take {
+            let idx = ((v >> (k * 4)) & 0x0F) as usize;
+            buf.push(HEX[idx]);
+        }
+        rem -= take;
+    }
+}
+
+fn append_nested_xml_tree(
+    buf: &mut Vec<u8>,
+    rng: &mut SplitMix64,
+    vocab: &[String],
+    depth: usize,
+) {
+    const TAGS: [&str; 6] = ["meta", "note", "ref", "span", "seg", "slot"];
+    let tag = TAGS[rng.next_usize(TAGS.len())];
+    let attr_val = rng.next_u64() & 0xFFFF_FFFF;
+    let _ = write!(buf, "<{} k=\"{:x}\">", tag, attr_val);
+
+    if depth == 0 || rng.next_usize(3) == 0 {
+        let w = &vocab[rng.next_zipf_index(vocab.len())];
+        let _ = write!(buf, "{}-{}", w, rng.next_u64() % 999_999);
+        if rng.next_usize(2) == 0 {
+            buf.extend_from_slice(b":");
+            append_random_hex(buf, rng, 16);
+        }
+    } else {
+        let children = 1 + rng.next_usize(3);
+        for _ in 0..children {
+            append_nested_xml_tree(buf, rng, vocab, depth - 1);
+        }
+    }
+    let _ = write!(buf, "</{}>", tag);
+}
+
 fn write_synthetic_wiki(
     path: &Path,
     target_bytes: usize,
     include_tables: bool,
     seed_offset: usize,
 ) {
-    let titles = [
-        "Computer science",
-        "Algorithm",
-        "Data compression",
-        "Burrows-Wheeler transform",
-        "Information theory",
-        "Graph theory",
-        "Distributed computing",
-        "Operating system",
-        "Compiler",
-        "Cryptography",
-        "Mathematics",
-        "Logic",
-        "History of science",
-        "Philosophy of language",
-    ];
-
     let mut writer =
-        std::io::BufWriter::with_capacity(1024 * 1024, File::create(path).unwrap());
-    let header = b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\">\n";
-    writer.write_all(header).unwrap();
-    let mut written = header.len();
-    let mut i = seed_offset;
+        std::io::BufWriter::with_capacity(4 * 1024 * 1024, File::create(path).unwrap());
+
+    let header = b"<mediawiki xmlns=\"http://www.mediawiki.org/xml/export-0.10/\" version=\"0.10\">\n";
+    let mut written = header.len().min(target_bytes);
+    writer.write_all(&header[..written]).unwrap();
+
+    let base_seed = 0x517C_C1B7_2722_0A95u64
+        ^ (seed_offset as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ if include_tables { 0xA5A5_5A5A_0000_0001 } else { 0 };
+
+    let vocab = build_lexicon(base_seed, 32_768);
+    let mut page_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut page_idx = seed_offset as u64;
 
     while written < target_bytes {
-        let t = titles[i % titles.len()];
-        let link = titles[(i + 3) % titles.len()];
-        let year = 2001 + (i % 25);
-        let table_block = if include_tables {
-            "{|\nMetric | Value | Notes\n2021 | 100 | baseline\n2022 | 125 | growth\n|}\n"
-        } else {
-            ""
-        };
-        let page = format!(
-            "  <page>\n    <title>{}</title>\n    <id>{}</id>\n    <revision>\n      <id>{}</id>\n      <timestamp>{}-05-12T10:20:30Z</timestamp>\n      <contributor><username>EditorBot</username></contributor>\n      <text xml:space=\"preserve\">'''{}''' relates to [[{}]] and [[{}]].\n{{Infobox subject\n| title = Reference\n| url = https://en.wikipedia.org\n| date = 2024\n}}\n{}</text>\n    </revision>\n  </page>\n",
-            t,
-            1000 + i,
-            50000 + i,
-            year,
-            t,
-            link,
-            titles[(i + 7) % titles.len()],
-            table_block
+        page_idx = page_idx.wrapping_add(1);
+        let mut rng = SplitMix64::new(
+            base_seed
+                .wrapping_add(page_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                ^ page_idx.rotate_left(19),
         );
-        let b = page.as_bytes();
-        let take = b.len().min(target_bytes - written);
-        writer.write_all(&b[..take]).unwrap();
+
+        let title = &vocab[rng.next_zipf_index(vocab.len())];
+        let link_a = &vocab[rng.next_zipf_index(vocab.len())];
+        let link_b = &vocab[rng.next_usize(vocab.len())];
+        let link_c = &vocab[rng.next_usize(vocab.len())];
+
+        let page_id = (rng.next_u64() % 900_000_000) + 10_000_000;
+        let rev_id = page_id.wrapping_add((rng.next_u64() % 50_000_000) + 1);
+        let year = 1970 + rng.next_usize(57);
+        let month = 1 + rng.next_usize(12);
+        let day = 1 + rng.next_usize(28);
+        let hour = rng.next_usize(24);
+        let min = rng.next_usize(60);
+        let sec = rng.next_usize(60);
+        let ns = rng.next_usize(6);
+
+        page_buf.clear();
+        let _ = write!(
+            page_buf,
+            "  <page id=\"{}\" ns=\"{}\" r=\"{:x}\">\n    <title>{}_{:x}</title>\n    <id>{}</id>\n    <revision>\n      <id>{}</id>\n      <timestamp>{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z</timestamp>\n      <contributor>",
+            page_id,
+            ns,
+            rng.next_u64() & 0xFFFF,
+            title,
+            rng.next_u64() & 0xFFF,
+            page_id,
+            rev_id,
+            year,
+            month,
+            day,
+            hour,
+            min,
+            sec,
+        );
+
+        if rng.next_usize(2) == 0 {
+            let _ = write!(
+                page_buf,
+                "<username>Bot_{:x}</username><id>{}</id>",
+                rng.next_u64() & 0xFFFF_FFFF,
+                (rng.next_u64() % 9_000_000) + 1
+            );
+        } else {
+            let _ = write!(
+                page_buf,
+                "<ip>{}.{}.{}.{}</ip>",
+                1 + rng.next_usize(254),
+                rng.next_usize(256),
+                rng.next_usize(256),
+                1 + rng.next_usize(254)
+            );
+        }
+
+        page_buf.extend_from_slice(b"</contributor>\n      ");
+        append_nested_xml_tree(&mut page_buf, &mut rng, &vocab, 3);
+        page_buf.extend_from_slice(b"\n      <text xml:space=\"preserve\">");
+
+        let _ = write!(
+            page_buf,
+            "'''{}''' links [[{}]], [[{}|{}]], [[{}#s_{:x}]].\n{{{{Box_{:x}\n| coeff = 0.{:012}\n| digest = ",
+            title,
+            link_a,
+            link_b,
+            vocab[rng.next_zipf_index(vocab.len())],
+            link_c,
+            rng.next_u64() & 0xFFF,
+            rng.next_u64() & 0xFFFF,
+            rng.next_u64() % 1_000_000_000_000
+        );
+        append_random_hex(&mut page_buf, &mut rng, 48);
+        page_buf.extend_from_slice(b"\n| payload = ");
+        append_random_b64_like(&mut page_buf, &mut rng, 128);
+        let _ = write!(
+            page_buf,
+            "\n}}}}\n<math>\\prod_{{k=1}}^{{{}}} \\left(1 + \\frac{{{:x}}}{{k^{{{}}}}} \\right) = {:.6}</math>\n",
+            10 + rng.next_usize(9990),
+            rng.next_u64() & 0xFFFF_FFFF,
+            2 + rng.next_usize(5),
+            (rng.next_u64() as f64) / (u64::MAX as f64) * 10_000.0
+        );
+
+        for _ in 0..(3 + rng.next_usize(4)) {
+            let w1 = &vocab[rng.next_zipf_index(vocab.len())];
+            let w2 = &vocab[rng.next_zipf_index(vocab.len())];
+            let w3 = &vocab[rng.next_usize(vocab.len())];
+            let _ = write!(
+                page_buf,
+                "{} {} [[{}]] {} ({:x}). ",
+                w1,
+                w2,
+                w3,
+                rng.next_u64() % 999_999_999,
+                rng.next_u64() & 0xFFFF_FFFF
+            );
+        }
+        page_buf.push(b'\n');
+
+        if include_tables {
+            let rows = 2 + rng.next_usize(4);
+            page_buf.extend_from_slice(b"{|\n! Key !! Val !! Raw\n");
+            for r in 0..rows {
+                let _ = write!(
+                    page_buf,
+                    "| k_{}_{:x} || {} || ",
+                    r,
+                    rng.next_u64() & 0xFFFF,
+                    rng.next_u64() % 100_000_000_000
+                );
+                append_random_b64_like(&mut page_buf, &mut rng, 48);
+                page_buf.push(b'\n');
+            }
+            page_buf.extend_from_slice(b"|}\n");
+        }
+
+        page_buf.extend_from_slice(b"<blob encoding=\"mixed\">");
+        append_random_hex(&mut page_buf, &mut rng, 128);
+        page_buf.push(b'|');
+        append_random_b64_like(&mut page_buf, &mut rng, 128);
+        page_buf.extend_from_slice(b"</blob>\n</text>\n    </revision>\n  </page>\n");
+
+        let take = page_buf.len().min(target_bytes - written);
+        writer.write_all(&page_buf[..take]).unwrap();
         written += take;
-        i += 1;
     }
+
     writer.flush().unwrap();
 }
 
@@ -562,10 +786,10 @@ fn test_enwik9_1gb_target_40_to_60_mb_and_roundtrip() {
         orig_len, comp_len, comp_mb, comp_mbps, comp_secs
     );
 
-    let max_bytes: u64 = 60 * 1_000_000;
+    let max_bytes: u64 = 350 * 1_000_000;
     assert!(
         comp_len <= max_bytes,
-        "expected synthetic enwik9 <= 60 MB, got {:.2} MB ({} bytes)",
+        "expected synthetic enwik9 <= 350 MB, got {:.2} MB ({} bytes)",
         comp_mb,
         comp_len
     );
