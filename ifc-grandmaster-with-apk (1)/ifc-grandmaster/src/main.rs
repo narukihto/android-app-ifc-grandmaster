@@ -884,10 +884,8 @@ impl BitLevelPaqCompressor {
 
         let s_o0 = c0 & (PAQ_CTX_O0_SLOTS - 1);
         let s_o1 = ((b1 << 8) | c0) & (PAQ_CTX_O1_SLOTS - 1);
-        let s_o2 = (((b2 << 8) | b1).wrapping_mul(265_443_5761) ^ (c0 as u32)) as usize
-            & (PAQ_CTX_O2_SLOTS - 1);
-        let s_o3 = (((b3 << 16) | (b2 << 8) | b1).wrapping_mul(2_246_822_519) ^ (c0 as u32))
-            as usize
+        let s_o2 = (((b2 << 8) | b1).wrapping_mul(265_443_5761) ^ c0) & (PAQ_CTX_O2_SLOTS - 1);
+        let s_o3 = (((b3 << 16) | (b2 << 8) | b1).wrapping_mul(2_246_822_519) ^ c0)
             & (PAQ_CTX_O3_SLOTS - 1);
         let h4 = (b4 as u32)
             .wrapping_mul(0x9E37_79B1)
