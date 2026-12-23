@@ -495,7 +495,7 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// 32-BIT BINARY ARITHMETIC CODER (12-BIT PROBABILITY SCALE: 1..=4095)
+// 32-BIT BINARY ARITHMETIC CODER (UNIFIED p = P(bit == 1), SCALE: 1..=4095)
 // ============================================================================
 
 struct BitArithmeticEncoder {
@@ -514,15 +514,18 @@ impl BitArithmeticEncoder {
     }
 
     #[inline]
-    fn encode_bit(&mut self, bit: u8, prob_4096: u32) {
-        let p = prob_4096.clamp(1, 4095) as u64;
+    fn encode_bit(&mut self, bit: u8, prob_one_4096: u32) {
+        let p1 = prob_one_4096.clamp(1, 4095) as u64;
+        let p0 = 4096u64 - p1;
         let range = (self.high - self.low) as u64;
-        let mid = self.low + (((range * p) >> 12) as u32).min(self.high - self.low - 1);
+        let mid = self.low + (((range * p0) >> 12) as u32).min(self.high - self.low - 1);
+
         if bit == 0 {
             self.high = mid;
         } else {
             self.low = mid + 1;
         }
+
         while ((self.low ^ self.high) & 0xFF00_0000) == 0 {
             self.out.push((self.low >> 24) as u8);
             self.low <<= 8;
@@ -566,10 +569,12 @@ impl<'a> BitArithmeticDecoder<'a> {
     }
 
     #[inline]
-    fn decode_bit(&mut self, prob_4096: u32) -> u8 {
-        let p = prob_4096.clamp(1, 4095) as u64;
+    fn decode_bit(&mut self, prob_one_4096: u32) -> u8 {
+        let p1 = prob_one_4096.clamp(1, 4095) as u64;
+        let p0 = 4096u64 - p1;
         let range = (self.high - self.low) as u64;
-        let mid = self.low + (((range * p) >> 12) as u32).min(self.high - self.low - 1);
+        let mid = self.low + (((range * p0) >> 12) as u32).min(self.high - self.low - 1);
+
         let bit = if self.code <= mid {
             self.high = mid;
             0u8
@@ -577,6 +582,7 @@ impl<'a> BitArithmeticDecoder<'a> {
             self.low = mid + 1;
             1u8
         };
+
         while ((self.low ^ self.high) & 0xFF00_0000) == 0 {
             self.low <<= 8;
             self.high = (self.high << 8) | 0xFF;
@@ -598,7 +604,7 @@ impl<'a> BitArithmeticDecoder<'a> {
 // ============================================================================
 
 struct StateMap {
-    table: Vec<u16>, // 12-bit prob (1..=4095) indexed by state (0..=255)
+    table: Vec<u16>,
 }
 
 impl StateMap {
@@ -607,18 +613,18 @@ impl StateMap {
         for s in 0..256 {
             let n0 = (s >> 1) as f64;
             let n1 = (s & 1) as f64;
-            let p = if n0 + n1 == 0.0 {
+            let p_one = if n0 + n1 == 0.0 {
                 0.5
             } else {
                 (n1 + 0.5) / (n0 + n1 + 1.0)
             };
-            table[s] = ((p * 4094.0) as u16).clamp(1, 4095);
+            table[s] = ((p_one * 4094.0) as u16).clamp(1, 4095);
         }
         Self { table }
     }
 
     #[inline]
-    fn p(&self, state: u8) -> u32 {
+    fn p_one(&self, state: u8) -> u32 {
         self.table[state as usize] as u32
     }
 
@@ -633,7 +639,6 @@ impl StateMap {
 
 #[inline]
 fn next_bit_history(state: u8, bit: u8) -> u8 {
-    // Compact 1-byte adaptive bit history (preserves recent bit & count bias)
     if state < 16 {
         ((state << 1) | (bit & 1)).max(1)
     } else {
@@ -681,14 +686,15 @@ impl MatchModel {
         ((h ^ (h >> 32)) as usize) & mask
     }
 
-    fn predict_prob_4096(&mut self, bit_idx: u8) -> u32 {
+    #[inline]
+    fn predict_prob_one_4096(&self, bit_idx: u8) -> u32 {
         if !self.active || self.match_len < PAQ_MATCH_MIN_LEN {
             return 2048;
         }
         let next_byte = self.ring[self.match_pos & (PAQ_MATCH_WINDOW_BYTES - 1)];
-        let pred_bit = (next_byte >> (7 - bit_idx)) & 1;
+        let pred_bit_one = ((next_byte >> (7 - bit_idx)) & 1) != 0;
         let conf = ((self.match_len.min(64) as u32) * 28).min(1800);
-        if pred_bit != 0 {
+        if pred_bit_one {
             (2048 + conf).min(4095)
         } else {
             (2048 - conf).max(1)
@@ -740,7 +746,7 @@ impl MatchModel {
 }
 
 struct ApmStage {
-    table: Vec<u16>, // 64 context buckets * 33 prob bins
+    table: Vec<u16>,
 }
 
 impl ApmStage {
@@ -756,9 +762,9 @@ impl ApmStage {
     }
 
     #[inline]
-    fn map_and_update(&mut self, ctx_bucket: usize, prob_4096: u32, bit: Option<u8>) -> u32 {
+    fn map_and_update(&mut self, ctx_bucket: usize, prob_one_4096: u32, bit: Option<u8>) -> u32 {
         let c = ctx_bucket & 63;
-        let scaled = prob_4096.clamp(1, 4095) * 32;
+        let scaled = prob_one_4096.clamp(1, 4095) * 32;
         let b0 = (scaled / 4096).min(31) as usize;
         let b1 = b0 + 1;
         let frac = scaled % 4096;
@@ -784,7 +790,6 @@ struct BitLevelPaqCompressor {
     apm1: ApmStage,
     apm2: ApmStage,
 
-    // BitHistory tables (1 byte u8 state)
     hist_o0: Vec<u8>,
     hist_o1: Vec<u8>,
     hist_o2: Vec<u8>,
@@ -796,10 +801,8 @@ struct BitLevelPaqCompressor {
 
     match_model: MatchModel,
 
-    // Logistic mixer weights (integer i32)
     weights: [i32; PAQ_NUM_MODELS],
 
-    // Byte context history
     prev_bytes: [u8; 8],
     cur_byte: u8,
     bit_idx: u8,
@@ -862,8 +865,8 @@ impl BitLevelPaqCompressor {
     }
 
     #[inline]
-    fn stretch(&self, p_4096: u32) -> i32 {
-        self.stretch_lut[(p_4096 as usize).min(4095)]
+    fn stretch(&self, p_one_4096: u32) -> i32 {
+        self.stretch_lut[(p_one_4096 as usize).min(4095)]
     }
 
     #[inline]
@@ -908,7 +911,7 @@ impl BitLevelPaqCompressor {
         [s_o0, s_o1, s_o2, s_o3, s_o4, s_o6, s_word, s_xml]
     }
 
-    fn predict_bit_prob(&mut self) -> (u32, [u32; PAQ_NUM_MODELS], [usize; 8]) {
+    fn predict_bit_prob_one(&mut self) -> (u32, [u32; PAQ_NUM_MODELS], [usize; 8]) {
         let slots = self.ctx_slots();
         let states = [
             self.hist_o0[slots[0]],
@@ -924,13 +927,13 @@ impl BitLevelPaqCompressor {
         let mut probs = [2048u32; PAQ_NUM_MODELS];
         let mut sum_s: i64 = 0;
         for i in 0..8 {
-            let p = self.state_map.p(states[i]);
+            let p = self.state_map.p_one(states[i]);
             probs[i] = p;
             let st = self.stretch(p) as i64;
             sum_s += (st * (self.weights[i] as i64)) >> 10;
         }
 
-        let p_match = self.match_model.predict_prob_4096(self.bit_idx);
+        let p_match = self.match_model.predict_prob_one_4096(self.bit_idx);
         probs[8] = p_match;
         let st_match = self.stretch(p_match) as i64;
         sum_s += (st_match * (self.weights[8] as i64)) >> 10;
@@ -939,14 +942,21 @@ impl BitLevelPaqCompressor {
         let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
         let p1 = self.apm1.map_and_update(apm_ctx, mixed, None);
         let p2 = self.apm2.map_and_update(apm_ctx, (mixed + p1) >> 1, None);
-        let final_p = ((mixed as u32 + p1 + p2 * 2) / 4).clamp(1, 4095);
+        let final_p_one = ((mixed + p1 + p2 * 2) / 4).clamp(1, 4095);
 
-        (final_p, probs, slots)
+        (final_p_one, probs, slots)
     }
 
-    fn update_after_bit(&mut self, bit: u8, probs: [u32; PAQ_NUM_MODELS], slots: [usize; 8], final_p: u32) {
-        let target = if bit != 0 { 4095i64 } else { 1i64 };
-        let err = target - (final_p as i64);
+    fn update_after_bit(
+        &mut self,
+        bit: u8,
+        probs: [u32; PAQ_NUM_MODELS],
+        slots: [usize; 8],
+        final_p_one: u32,
+    ) {
+        let actual_bit = bit & 1;
+        let target = if actual_bit != 0 { 4095i64 } else { 1i64 };
+        let err = target - (final_p_one as i64);
 
         for i in 0..PAQ_NUM_MODELS {
             let st = self.stretch(probs[i]) as i64;
@@ -955,43 +965,42 @@ impl BitLevelPaqCompressor {
         }
 
         let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
-        let _ = self.apm1.map_and_update(apm_ctx, final_p, Some(bit));
-        let _ = self.apm2.map_and_update(apm_ctx, final_p, Some(bit));
+        let _ = self.apm1.map_and_update(apm_ctx, final_p_one, Some(actual_bit));
+        let _ = self.apm2.map_and_update(apm_ctx, final_p_one, Some(actual_bit));
 
-        // Update StateMap & BitHistory
         let s0 = self.hist_o0[slots[0]];
-        self.state_map.update(s0, bit, 4);
-        self.hist_o0[slots[0]] = next_bit_history(s0, bit);
+        self.state_map.update(s0, actual_bit, 4);
+        self.hist_o0[slots[0]] = next_bit_history(s0, actual_bit);
 
         let s1 = self.hist_o1[slots[1]];
-        self.state_map.update(s1, bit, 4);
-        self.hist_o1[slots[1]] = next_bit_history(s1, bit);
+        self.state_map.update(s1, actual_bit, 4);
+        self.hist_o1[slots[1]] = next_bit_history(s1, actual_bit);
 
         let s2 = self.hist_o2[slots[2]];
-        self.state_map.update(s2, bit, 4);
-        self.hist_o2[slots[2]] = next_bit_history(s2, bit);
+        self.state_map.update(s2, actual_bit, 4);
+        self.hist_o2[slots[2]] = next_bit_history(s2, actual_bit);
 
         let s3 = self.hist_o3[slots[3]];
-        self.state_map.update(s3, bit, 4);
-        self.hist_o3[slots[3]] = next_bit_history(s3, bit);
+        self.state_map.update(s3, actual_bit, 4);
+        self.hist_o3[slots[3]] = next_bit_history(s3, actual_bit);
 
         let s4 = self.hist_o4[slots[4]];
-        self.state_map.update(s4, bit, 4);
-        self.hist_o4[slots[4]] = next_bit_history(s4, bit);
+        self.state_map.update(s4, actual_bit, 4);
+        self.hist_o4[slots[4]] = next_bit_history(s4, actual_bit);
 
         let s6 = self.hist_o6[slots[5]];
-        self.state_map.update(s6, bit, 4);
-        self.hist_o6[slots[5]] = next_bit_history(s6, bit);
+        self.state_map.update(s6, actual_bit, 4);
+        self.hist_o6[slots[5]] = next_bit_history(s6, actual_bit);
 
         let sw = self.hist_word[slots[6]];
-        self.state_map.update(sw, bit, 4);
-        self.hist_word[slots[6]] = next_bit_history(sw, bit);
+        self.state_map.update(sw, actual_bit, 4);
+        self.hist_word[slots[6]] = next_bit_history(sw, actual_bit);
 
         let sx = self.hist_xml[slots[7]];
-        self.state_map.update(sx, bit, 4);
-        self.hist_xml[slots[7]] = next_bit_history(sx, bit);
+        self.state_map.update(sx, actual_bit, 4);
+        self.hist_xml[slots[7]] = next_bit_history(sx, actual_bit);
 
-        self.cur_byte = (self.cur_byte << 1) | (bit & 1);
+        self.cur_byte = (self.cur_byte << 1) | actual_bit;
         self.bit_idx += 1;
 
         if self.bit_idx == 8 {
@@ -999,7 +1008,6 @@ impl BitLevelPaqCompressor {
             self.cur_byte = 0;
             self.bit_idx = 0;
 
-            // Update word context
             if b.is_ascii_alphanumeric() || b == b'_' {
                 self.word_hash = self.word_hash.wrapping_mul(16_777_619) ^ (b as u32);
             } else if self.word_hash != 0 {
@@ -1007,7 +1015,6 @@ impl BitLevelPaqCompressor {
                 self.word_hash = 0;
             }
 
-            // Update XML tag context
             if b == b'<' {
                 self.in_xml_tag = true;
                 self.xml_buf = 0;
@@ -1023,7 +1030,6 @@ impl BitLevelPaqCompressor {
                 self.xml_buf = self.xml_buf.wrapping_mul(31) ^ (b as u32);
             }
 
-            // Shift byte history & update match model
             for i in (1..8).rev() {
                 self.prev_bytes[i] = self.prev_bytes[i - 1];
             }
@@ -1033,10 +1039,7 @@ impl BitLevelPaqCompressor {
             self.bytes_processed += 1;
             if self.bytes_processed - self.last_progress_mark >= PAQ_PROGRESS_INTERVAL as u64 {
                 self.last_progress_mark = self.bytes_processed;
-                eprintln!(
-                    "[PAQ-GM] Processed {} bytes",
-                    self.bytes_processed
-                );
+                eprintln!("[PAQ-GM] Processed {} bytes", self.bytes_processed);
                 let _ = io::stderr().flush();
             }
         }
@@ -1047,9 +1050,9 @@ impl BitLevelPaqCompressor {
         for &b in data {
             for shift in (0..8).rev() {
                 let bit = (b >> shift) & 1;
-                let (p, probs, slots) = self.predict_bit_prob();
-                enc.encode_bit(bit, p);
-                self.update_after_bit(bit, probs, slots, p);
+                let (p_one, probs, slots) = self.predict_bit_prob_one();
+                enc.encode_bit(bit, p_one);
+                self.update_after_bit(bit, probs, slots, p_one);
             }
         }
         enc.finish()
@@ -1061,14 +1064,31 @@ impl BitLevelPaqCompressor {
         for _ in 0..expected_len {
             let mut b = 0u8;
             for shift in (0..8).rev() {
-                let (p, probs, slots) = self.predict_bit_prob();
-                let bit = dec.decode_bit(p);
-                self.update_after_bit(bit, probs, slots, p);
+                let (p_one, probs, slots) = self.predict_bit_prob_one();
+                let bit = dec.decode_bit(p_one);
+                self.update_after_bit(bit, probs, slots, p_one);
                 b |= bit << shift;
             }
             out.push(b);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod paq_quick_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_aaaa_roundtrip_and_ratio() {
+        let input = vec![b'a'; 4096];
+        let mut enc = BitLevelPaqCompressor::new();
+        let coded = enc.encode_bytes(&input);
+        assert!(coded.len() < 128, "expected tiny payload, got {} bytes", coded.len());
+
+        let mut dec = BitLevelPaqCompressor::new();
+        let decoded = dec.decode_bytes(&coded, input.len()).unwrap();
+        assert_eq!(decoded, input);
     }
 }
 
@@ -3271,20 +3291,16 @@ fn compress_grandmaster_chunk(
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // 1. الطي السريع للوسوم والتواريخ وروابط [[...]] عبر title_to_id
     let folded = apotheosis_fold_fast(raw, header);
-
-    // 2. بوابة التوقع الثلاثي للكلمات (TOP1/TOP2)
     let gated = apply_trigram_gate(&folded, header);
     drop(folded);
     let gated_len = gated.len() as u32;
 
-    // 3. ضغط مباشر على مستوى البت عبر BitLevelPaqCompressor (بدون BWT وبدون MTF/RLE0)
     let coded = paq.encode_bytes(&gated);
     drop(gated);
 
     let mut payload = Vec::with_capacity(9 + coded.len());
-    payload.push(5u8); // version 5: fast fold + trigram gate + BitLevelPaqCompressor
+    payload.push(5u8);
     payload.extend_from_slice(&gated_len.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
