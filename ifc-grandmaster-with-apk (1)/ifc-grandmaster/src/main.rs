@@ -65,6 +65,7 @@ const GM_ESC_TIER1: u8 = 0x1C;
 const GM_ESC_TIER2: u8 = 0x1D;
 const GM_DICT_MAX_ENTRIES: usize = 32_768;
 const GM_FREQ_CAP: usize = 1_500_000;
+const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
 const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
@@ -435,22 +436,29 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// GRANDMASTER GLOBAL DICTIONARY (CRC32 LE + BOUNDED <= 1.5M FREQ MAP)
+// GRANDMASTER GLOBAL DICTIONARY (CRC32 LE + MULTI-WORD PHRASES + BOUNDED 1.5M)
 // ============================================================================
 
 #[derive(Clone)]
 struct GrandmasterDict {
     entries: Arc<Vec<Vec<u8>>>,
     entry_to_id: Arc<HashMap<Vec<u8>, u16>>,
+    max_entry_len: usize,
 }
 
 impl GrandmasterDict {
     fn build(entries: Vec<Vec<u8>>) -> Self {
         let capped = entries.len().min(GM_DICT_MAX_ENTRIES);
+        let mut max_entry_len = 0usize;
         let entries: Vec<Vec<u8>> = entries
             .into_iter()
             .take(capped)
             .filter(|w| !w.is_empty() && w.len() <= 255)
+            .inspect(|w| {
+                if w.len() > max_entry_len {
+                    max_entry_len = w.len();
+                }
+            })
             .collect();
         let mut map = HashMap::with_capacity(entries.len().min(GM_DICT_MAX_ENTRIES) * 2);
         for (i, w) in entries.iter().enumerate() {
@@ -459,6 +467,7 @@ impl GrandmasterDict {
         Self {
             entries: Arc::new(entries),
             entry_to_id: Arc::new(map),
+            max_entry_len,
         }
     }
 
@@ -526,6 +535,21 @@ impl GrandmasterDict {
     }
 }
 
+#[inline]
+fn insert_bounded_freq(freq: &mut HashMap<Vec<u8>, u32>, key: &[u8]) {
+    if let Some(c) = freq.get_mut(key) {
+        *c = c.saturating_add(1);
+        return;
+    }
+    if freq.len() >= GM_FREQ_CAP {
+        freq.retain(|_, &mut c| c > 1);
+        if freq.len() >= GM_FREQ_CAP {
+            return;
+        }
+    }
+    freq.insert(key.to_vec(), 1);
+}
+
 fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<GrandmasterDict>> {
     if file_size < 4096 {
         return Ok(None);
@@ -533,7 +557,16 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
     let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
     let mut freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
-    let mut carry: Vec<u8> = Vec::with_capacity(4096);
+    let mut carry: Vec<u8> = Vec::with_capacity(8192);
+
+    // Seed common markup/phrase anchors so they compete fairly if present
+    let seed_phrases: &[&[u8]] = &[
+        b" of the ",
+        b" in the ",
+        b" and the ",
+        b"[[Category:",
+        b"</text>",
+    ];
 
     loop {
         let n = stream.read(&mut chunk)?;
@@ -542,6 +575,8 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
         }
         carry.extend_from_slice(&chunk[..n]);
 
+        // 1. Collect multi-word phrases (2..=5 words with surrounding spaces/delimiters)
+        let mut word_spans: Vec<(usize, usize)> = Vec::with_capacity(2048);
         let mut i = 0usize;
         while i < carry.len() {
             if carry[i].is_ascii_alphanumeric() {
@@ -549,27 +584,54 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
                 while i < carry.len() && (carry[i].is_ascii_alphanumeric() || carry[i] == b'_') {
                     i += 1;
                 }
-                let tok = &carry[start..i];
+                let end = i;
+                let tok = &carry[start..end];
                 if tok.len() >= 3 && tok.len() <= 64 {
-                    if let Some(c) = freq.get_mut(tok) {
-                        *c = c.saturating_add(1);
-                    } else {
-                        if freq.len() >= GM_FREQ_CAP {
-                            freq.retain(|_, &mut c| c > 1);
-                            if freq.len() >= GM_FREQ_CAP {
-                                continue;
-                            }
-                        }
-                        freq.insert(tok.to_vec(), 1);
-                    }
+                    insert_bounded_freq(&mut freq, tok);
                 }
+                word_spans.push((start, end));
             } else {
                 i += 1;
             }
         }
 
-        if carry.len() > 256 {
-            let keep = carry.len() - 256;
+        // Sliding 2..=5 word phrase spans (including leading/trailing single space when adjacent)
+        let w_len = word_spans.len();
+        for idx in 0..w_len {
+            let base_start = word_spans[idx].0;
+            let p_start = if base_start > 0 && carry[base_start - 1] == b' ' {
+                base_start - 1
+            } else {
+                base_start
+            };
+            let max_span = (idx + 5).min(w_len);
+            for end_idx in (idx + 1)..max_span {
+                let raw_end = word_spans[end_idx].1;
+                if raw_end - p_start > 128 {
+                    break;
+                }
+                let p_end = if raw_end < carry.len() && carry[raw_end] == b' ' {
+                    raw_end + 1
+                } else {
+                    raw_end
+                };
+                if p_end - p_start >= 6 && p_end - p_start <= 128 {
+                    insert_bounded_freq(&mut freq, &carry[p_start..p_end]);
+                }
+            }
+        }
+
+        // Count anchor phrases when present in carry
+        for &sp in seed_phrases {
+            let mut pos = 0usize;
+            while let Some(hit) = find_subslice(&carry, sp, pos) {
+                insert_bounded_freq(&mut freq, sp);
+                pos = hit + sp.len();
+            }
+        }
+
+        if carry.len() > 512 {
+            let keep = carry.len() - 512;
             carry.drain(..keep);
         }
     }
@@ -579,17 +641,30 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
         return Ok(None);
     }
 
-    let mut ranked: Vec<(Vec<u8>, u32)> = freq.into_iter().collect();
+    let mut ranked: Vec<(Vec<u8>, u32, usize)> = freq
+        .into_iter()
+        .map(|(w, c)| {
+            let savings = (c as usize).saturating_mul(w.len().saturating_sub(2));
+            (w, c, savings)
+        })
+        .collect();
     drop(carry);
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_unstable_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.0.len().cmp(&a.0.len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     ranked.truncate(GM_DICT_MAX_ENTRIES);
-    let entries: Vec<Vec<u8>> = ranked.into_iter().map(|(w, _)| w).collect();
+    let entries: Vec<Vec<u8>> = ranked.into_iter().map(|(w, _, _)| w).collect();
     Ok(Some(GrandmasterDict::build(entries)))
 }
 
 fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u8> {
     let mut out = Vec::with_capacity(folded.len());
     let mut i = 0usize;
+    let max_len = dict.map(|d| d.max_entry_len).unwrap_or(0);
+
     while i < folded.len() {
         let b = folded[i];
         if b == GM_ESC_TIER1 {
@@ -606,27 +681,26 @@ fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u8
             continue;
         }
         if let Some(d) = dict {
-            if b.is_ascii_alphanumeric() {
-                let start = i;
-                while i < folded.len()
-                    && (folded[i].is_ascii_alphanumeric() || folded[i] == b'_')
-                {
-                    i += 1;
-                }
-                let tok = &folded[start..i];
-                if let Some(&id) = d.entry_to_id.get(tok) {
-                    if (id as usize) < 256 {
-                        out.push(GM_ESC_TIER1);
-                        out.push(id as u8);
-                    } else if (id as usize) < GM_DICT_MAX_ENTRIES {
-                        out.push(GM_ESC_TIER2);
-                        out.extend_from_slice(&id.to_le_bytes());
-                    } else {
-                        out.extend_from_slice(tok);
+            let upper = (i + max_len).min(folded.len());
+            let mut matched: Option<(usize, u16)> = None;
+            for end in (i + 3..=upper).rev() {
+                let candidate = &folded[i..end];
+                if let Some(&id) = d.entry_to_id.get(candidate) {
+                    if (id as usize) < GM_DICT_MAX_ENTRIES {
+                        matched = Some((end, id));
+                        break;
                     }
-                } else {
-                    out.extend_from_slice(tok);
                 }
+            }
+            if let Some((end, id)) = matched {
+                if (id as usize) < 256 {
+                    out.push(GM_ESC_TIER1);
+                    out.push(id as u8);
+                } else {
+                    out.push(GM_ESC_TIER2);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                i = end;
                 continue;
             }
         }
@@ -1817,7 +1891,7 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 // ============================================================================
-// STAGE 5: 4-HEAD & 6-HEAD CONTEXT MIXER + APM + FENWICK258 + RANGE CODER 64
+// STAGE 5: 4-HEAD & 6-HEAD CONTEXT MIXER + NEURAL + APM + FENWICK258 + RC64
 // ============================================================================
 
 struct Fenwick258 {
@@ -1896,6 +1970,101 @@ impl Fenwick258 {
     fn prob_scaled(&self, sym: usize) -> u32 {
         let t = self.total.max(1) as u64;
         (((self.freqs[sym].max(1) as u64) * (RC_SCALE as u64)) / t).max(1) as u32
+    }
+}
+
+/// Deterministic fixed-memory (< 2 MB) online perceptron/gated byte predictor.
+/// Uses 65,536 `i32` weights (256 KB) conditioned on 4-byte history + bit-level features.
+struct OnlineByteNeuralPredictor {
+    weights: Vec<i32>,
+    scores_buf: [i64; RC_ALPHA],
+    probs_buf: [u32; RC_ALPHA],
+}
+
+impl OnlineByteNeuralPredictor {
+    fn new() -> Self {
+        Self {
+            weights: vec![0i32; GM_NEURAL_WEIGHTS_LEN],
+            scores_buf: [0i64; RC_ALPHA],
+            probs_buf: [1u32; RC_ALPHA],
+        }
+    }
+
+    #[inline]
+    fn feature_idx(history: &[u8; 520], hist_pos: usize, sym: usize, bit_lane: usize) -> usize {
+        let prev = |back: usize| history[(hist_pos + 520 - back) % 520] as usize;
+        let b1 = prev(1);
+        let b2 = prev(2);
+        let b3 = prev(3);
+        let b4 = prev(4);
+        let ctx_hash = ((b1 << 8) ^ (b2 << 3) ^ (b3.wrapping_mul(31)) ^ (b4.wrapping_mul(131)))
+            .wrapping_mul(265_443_576_1usize);
+        let sym_mix = (sym.wrapping_mul(977)) ^ (bit_lane << 11);
+        (ctx_hash ^ sym_mix) & (GM_NEURAL_WEIGHTS_LEN - 1)
+    }
+
+    fn predict_probs(&mut self, history: &[u8; 520], hist_pos: usize) -> &[u32; RC_ALPHA] {
+        let mut min_s = i64::MAX;
+        for sym in 0..RC_ALPHA {
+            let bit_lane = (sym >> 6) & 3;
+            let idx0 = Self::feature_idx(history, hist_pos, sym, bit_lane);
+            let idx1 = idx0 ^ ((sym & 0x3F) << 2);
+            let s = ((self.weights[idx0] as i64) + (self.weights[idx1 >> 0 & (GM_NEURAL_WEIGHTS_LEN - 1)] as i64)) >> 4;
+            self.scores_buf[sym] = s;
+            if s < min_s {
+                min_s = s;
+            }
+        }
+
+        let mut sum_w = 0u64;
+        for sym in 0..RC_ALPHA {
+            let shifted = (self.scores_buf[sym] - min_s).clamp(0, 4096) as u64;
+            let w = 1u64 + (shifted >> 3);
+            self.probs_buf[sym] = w as u32;
+            sum_w += w;
+        }
+
+        let denom = sum_w.max(1);
+        let mut acc = 0u32;
+        for sym in 0..RC_ALPHA {
+            let p = (((self.probs_buf[sym] as u64) * (RC_SCALE as u64)) / denom).max(1) as u32;
+            self.probs_buf[sym] = p;
+            acc = acc.saturating_add(p);
+        }
+        let mut k = 0usize;
+        while acc < RC_SCALE {
+            self.probs_buf[k % RC_ALPHA] += 1;
+            acc += 1;
+            k += 1;
+        }
+        while acc > RC_SCALE {
+            let i = k % RC_ALPHA;
+            if self.probs_buf[i] > 1 {
+                self.probs_buf[i] -= 1;
+                acc -= 1;
+            }
+            k += 1;
+        }
+        &self.probs_buf
+    }
+
+    fn update(&mut self, history: &[u8; 520], hist_pos: usize, target_sym: usize) {
+        let target_p = self.probs_buf[target_sym] as i64;
+        let avg_p = (RC_SCALE as i64) / (RC_ALPHA as i64);
+        let err = ((target_p - avg_p) >> 4).clamp(-64, 64) as i32;
+
+        for sym in 0..RC_ALPHA {
+            let bit_lane = (sym >> 6) & 3;
+            let idx0 = Self::feature_idx(history, hist_pos, sym, bit_lane);
+            let idx1 = idx0 ^ ((sym & 0x3F) << 2);
+            if sym == target_sym {
+                self.weights[idx0] = self.weights[idx0].saturating_add(err).clamp(-65536, 65536);
+                self.weights[idx1] = self.weights[idx1].saturating_add(err / 2).clamp(-65536, 65536);
+            } else {
+                let decay = self.weights[idx0] / 256;
+                self.weights[idx0] = self.weights[idx0].saturating_sub(decay);
+            }
+        }
     }
 }
 
@@ -2060,10 +2229,11 @@ struct ContextMixer6Head {
     order3: Vec<Fenwick258>,
     order4: Vec<Fenwick258>,
     skip512: Vec<Fenwick258>,
+    neural: OnlineByteNeuralPredictor,
     apm_bias: [i16; 64],
     mixed_fw: Fenwick258,
     scaled_buf: [u32; RC_ALPHA],
-    weights: [i32; 6],
+    weights: [i32; 7],
     history: [u8; 520],
     hist_pos: usize,
 }
@@ -2077,10 +2247,11 @@ impl ContextMixer6Head {
             order3: (0..MIXER_O2_SLOTS).map(|_| Fenwick258::new()).collect(),
             order4: (0..MIXER_O6_SLOTS).map(|_| Fenwick258::new()).collect(),
             skip512: (0..MIXER_SKIP512_SLOTS).map(|_| Fenwick258::new()).collect(),
+            neural: OnlineByteNeuralPredictor::new(),
             apm_bias: [0i16; 64],
             mixed_fw: Fenwick258::new(),
             scaled_buf: [1u32; RC_ALPHA],
-            weights: [32, 32, 32, 32, 32, 32],
+            weights: [32, 32, 32, 32, 32, 32, 32],
             history: [0u8; 520],
             hist_pos: 0,
         }
@@ -2116,8 +2287,11 @@ impl ContextMixer6Head {
             (self.weights[3] >> 5).max(1) as i64,
             (self.weights[4] >> 5).max(1) as i64,
             (self.weights[5] >> 5).max(1) as i64,
+            (self.weights[6] >> 5).max(1) as i64,
         ];
-        let w_sum = (w[0] + w[1] + w[2] + w[3] + w[4] + w[5]).max(1);
+        let w_sum = (w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6]).max(1);
+
+        let neural_probs = *self.neural.predict_probs(&self.history, self.hist_pos);
 
         let mut freqs = [1u32; RC_ALPHA];
         let mut acc_freqs = 0u32;
@@ -2128,8 +2302,15 @@ impl ContextMixer6Head {
             let p3 = self.order3[o3].prob_scaled(s) as i64;
             let p4 = self.order4[o4].prob_scaled(s) as i64;
             let p5 = self.skip512[s512].prob_scaled(s) as i64;
-            let mut mixed =
-                (p0 * w[0] + p1 * w[1] + p2 * w[2] + p3 * w[3] + p4 * w[4] + p5 * w[5]) / w_sum;
+            let pn = neural_probs[s] as i64;
+            let mut mixed = (p0 * w[0]
+                + p1 * w[1]
+                + p2 * w[2]
+                + p3 * w[3]
+                + p4 * w[4]
+                + p5 * w[5]
+                + pn * w[6])
+                / w_sum;
             let bucket = ((mixed * 63) / (RC_SCALE as i64)).clamp(0, 63) as usize;
             mixed = (mixed + (self.apm_bias[bucket] as i64)).max(1);
             let f = mixed as u32;
@@ -2165,6 +2346,7 @@ impl ContextMixer6Head {
 
     fn update(&mut self, sym: usize) {
         let (o1, o2, o3, o4, s512) = self.ctx_indices();
+        let pn = self.neural.probs_buf[sym] as i32;
         let p = [
             self.order0.prob_scaled(sym) as i32,
             self.order1[o1].prob_scaled(sym) as i32,
@@ -2172,9 +2354,10 @@ impl ContextMixer6Head {
             self.order3[o3].prob_scaled(sym) as i32,
             self.order4[o4].prob_scaled(sym) as i32,
             self.skip512[s512].prob_scaled(sym) as i32,
+            pn,
         ];
-        let avg = (p[0] + p[1] + p[2] + p[3] + p[4] + p[5]) / 6;
-        for h in 0..6 {
+        let avg = (p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6]) / 7;
+        for h in 0..7 {
             let err = (p[h] - avg) >> 8;
             self.weights[h] = (self.weights[h] + err).clamp(32, 4096);
         }
@@ -2182,6 +2365,8 @@ impl ContextMixer6Head {
         let bucket = (((avg.max(0) as i64) * 63) / (RC_SCALE as i64)).clamp(0, 63) as usize;
         let target_bias = (((p[4] - avg) >> 6) as i16).clamp(-256, 256);
         self.apm_bias[bucket] = ((self.apm_bias[bucket] as i32 * 7 + target_bias as i32) >> 3) as i16;
+
+        self.neural.update(&self.history, self.hist_pos, sym);
 
         self.order0.add(sym, 4);
         self.order1[o1].add(sym, 8);
