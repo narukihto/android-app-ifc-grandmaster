@@ -1321,7 +1321,6 @@ fn scan_apotheosis_header_bounded(
     ranked_titles.truncate(max_titles);
     let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
     titles.sort_unstable();
-    drop(ranked_titles);
 
     word_freq.retain(|_, &mut c| c > 1);
     let mut ranked_words: Vec<(u64, u32, Vec<u8>)> = word_freq
@@ -1336,7 +1335,6 @@ fn scan_apotheosis_header_bounded(
     ranked_words.truncate(max_words);
     ranked_words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let morph_vocab: Vec<Vec<u8>> = ranked_words.into_iter().map(|(_, _, w)| w).collect();
-    drop(ranked_words);
 
     let hdr = ApotheosisHeader::build(titles, morph_vocab);
     eprintln!(
