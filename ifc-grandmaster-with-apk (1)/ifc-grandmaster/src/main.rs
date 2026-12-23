@@ -2746,7 +2746,7 @@ fn grandmaster_range_decode_bwt(
 fn compress_grandmaster_chunk(
     chunk_idx: usize,
     raw: &[u8],
-    apotheosis_hdr: Option<&ApotheosisHeader>,
+    _apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
     mixer: &mut ContextMixer4Head,
@@ -2759,53 +2759,22 @@ fn compress_grandmaster_chunk(
     let t1 = Instant::now();
     let (reordered, perm, page_count) = reorder_pages_in_chunk_gm(raw);
     eprintln!(
-        "[GM Step 1/4] Reordered {} pages in {:.2}s",
+        "[GM Step 1/3] Reordered {} pages in {:.2}s",
         page_count,
         t1.elapsed().as_secs_f64()
     );
 
-    const FOLD_SLICE_SIZE: usize = 8 * 1024 * 1024;
     let t2 = Instant::now();
-    eprintln!(
-        "[GM Step 2/4] Folding {} bytes in 8 MiB slices...",
-        reordered.len()
-    );
-    let mut folded = Vec::with_capacity(reordered.len());
-    let mut offset = 0usize;
-    while offset < reordered.len() {
-        let end = (offset + FOLD_SLICE_SIZE).min(reordered.len());
-        let folded_slice = apotheosis_fold(&reordered[offset..end], apotheosis_hdr);
-        folded.extend_from_slice(&folded_slice);
-        drop(folded_slice);
-        offset = end;
-    }
-    let folded_len = folded.len();
+    let tokens = grandmaster_tokenize(&reordered, gm_dict);
+    let token_count = tokens.len();
     drop(reordered);
     eprintln!(
-        "[GM Step 2/4] Folded to {} bytes in {:.2}s",
-        folded_len,
+        "[GM Step 2/3] Tokenized to {} tokens in {:.2}s",
+        token_count,
         t2.elapsed().as_secs_f64()
     );
 
     let t3 = Instant::now();
-    eprintln!(
-        "[GM Step 3/4] Tokenizing {} folded bytes...",
-        folded_len
-    );
-    let tokens = grandmaster_tokenize(&folded, gm_dict);
-    let token_count = tokens.len();
-    drop(folded);
-    eprintln!(
-        "[GM Step 3/4] Tokenized to {} tokens in {:.2}s",
-        token_count,
-        t3.elapsed().as_secs_f64()
-    );
-
-    let t4 = Instant::now();
-    eprintln!(
-        "[GM Step 4/4] Building token bytes & starting BWT for {} tokens...",
-        token_count
-    );
     let mut tok_bytes = Vec::with_capacity(token_count * 2);
     for &t in &tokens {
         tok_bytes.extend_from_slice(&t.to_le_bytes());
@@ -2818,10 +2787,6 @@ fn compress_grandmaster_chunk(
         bwt_encode(&tok_bytes)
     };
     drop(tok_bytes);
-    eprintln!(
-        "[GM Step 4/4] BWT complete ({} bytes), running WFC+RangeCoder...",
-        bwt_col.len()
-    );
 
     let rle = wfc_rle0_encode(&bwt_col);
     drop(bwt_col);
@@ -2834,10 +2799,11 @@ fn compress_grandmaster_chunk(
     let rle_byte_len = rle_bytes.len() as u32;
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
+    let comp_len = coded.len();
     eprintln!(
-        "[GM Step 4/4] BWT+Encoded to {} bytes in {:.2}s",
-        coded.len(),
-        t4.elapsed().as_secs_f64()
+        "[GM Step 3/3] BWT+Encoded to {} bytes in {:.2}s",
+        comp_len,
+        t3.elapsed().as_secs_f64()
     );
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
@@ -2854,16 +2820,15 @@ fn compress_grandmaster_chunk(
     payload.extend_from_slice(&rle_byte_len.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
-    let comp_len = payload.len();
+    let total_payload_len = payload.len();
     drop(coded);
 
     eprintln!(
-        "[GM Chunk {}] raw={}B -> folded={}B -> tokens={} -> compressed={}B ({:.2}s)",
+        "[GM Chunk {}] raw={}B -> tokens={} -> compressed={}B ({:.2}s)",
         chunk_idx,
         raw.len(),
-        folded_len,
         token_count,
-        comp_len,
+        total_payload_len,
         t_total.elapsed().as_secs_f64()
     );
 
@@ -2887,7 +2852,7 @@ fn compress_grandmaster_chunk(
 fn decompress_grandmaster_chunk(
     payload: &[u8],
     orig_len: usize,
-    apotheosis_hdr: Option<&ApotheosisHeader>,
+    _apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     mixer: &mut ContextMixer4Head,
 ) -> io::Result<Vec<u8>> {
@@ -2977,10 +2942,8 @@ fn decompress_grandmaster_chunk(
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     drop(tok_bytes);
-    let folded = grandmaster_untokenize(&tokens, gm_dict)?;
+    let reordered = grandmaster_untokenize(&tokens, gm_dict)?;
     drop(tokens);
-    let reordered = apotheosis_unfold(&folded, apotheosis_hdr)?;
-    drop(folded);
     let restored = if let Some(p) = perm {
         restore_pages_order(&reordered, &p)?
     } else {
