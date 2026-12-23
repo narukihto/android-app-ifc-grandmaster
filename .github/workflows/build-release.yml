@@ -42,8 +42,15 @@ jobs:
       - name: Download and extract official enwik9 (1 GB)
         run: |
           mkdir -p /tmp/hutter
-          URL=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
-          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" "$URL" -o /tmp/hutter/enwik9.zip
+          URL1=$(printf "https://%s/dc/%s" "mattmahoney.net" "enwik9.zip")
+          URL2=$(printf "https://%s/download/enwik9/%s" "archive.org" "enwik9.zip")
+          curl -fL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL1" -o /tmp/hutter/enwik9.zip || true
+          SIZE=$(stat -c%s /tmp/hutter/enwik9.zip 2>/dev/null || echo 0)
+          if [ "$SIZE" -lt 300000000 ]; then
+            echo "Primary mirror returned $SIZE bytes, switching to Archive.org mirror..."
+            curl -fL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL2" -o /tmp/hutter/enwik9.zip
+          fi
+          ls -lh /tmp/hutter/enwik9.zip
           unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
           ls -lh /tmp/hutter/enwik9
 
