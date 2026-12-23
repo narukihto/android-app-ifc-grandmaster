@@ -2752,7 +2752,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer64Head) -> Vec<u8> {
+fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
         mixer.prepare_mixed_fenwick();
@@ -2771,7 +2771,7 @@ fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer64Head) 
 fn grandmaster_range_decode_bwt(
     payload: &[u8],
     expected_len: usize,
-    mixer: &mut ContextMixer64Head,
+    mixer: &mut ContextMixer6Head,
 ) -> io::Result<Vec<u8>> {
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
@@ -2801,7 +2801,7 @@ fn compress_grandmaster_chunk(
     raw: &[u8],
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
-    mixer: &mut ContextMixer64Head,
+    mixer: &mut ContextMixer6Head,
 ) -> CompressedChunk {
     eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
     let t_total = Instant::now();
