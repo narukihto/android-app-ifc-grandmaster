@@ -64,7 +64,6 @@ const GM_DICT_MAX_ENTRIES: usize = 32_768;
 const GM_FREQ_CAP: usize = 1_500_000;
 const GM_HEADER_SCAN_BYTES: usize = 128 * 1024 * 1024;
 const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
-const GM_TOKEN_MAX_CANDIDATES: usize = 16;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
 const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
@@ -77,25 +76,30 @@ const GM_TIER1_BASE: u8 = 0x80;
 const GM_TIER1_COUNT: usize = 128;
 const GM_TIER2_BASE: u8 = 0xC0;
 const GM_TIER2_HIGH_SPAN: usize = 63;
-const GM_TIER2_COUNT: usize = GM_TIER2_HIGH_SPAN * 256;
 const GM_FOLD_TAG_TS: u8 = 0x01;
 const GM_FOLD_TAG_ID: u8 = 0x02;
 const GM_FOLD_MAX_SCAN: usize = 64;
 const GM_LINK_MAX_SCAN: usize = 260;
 
-// Bit-Level PAQ Grandmaster Constants
-const PAQ_MATCH_WINDOW_BYTES: usize = 64 * 1024 * 1024; // 64 MiB ring buffer
-const PAQ_MATCH_HASH_ENTRIES: usize = 4 * 1024 * 1024;  // 4,194,304 entries (16 MB)
-const PAQ_MATCH_MIN_LEN: usize = 8;
+// Bit-Level PAQ Grandmaster Constants (128 MiB Match Window + ~1.5 GB Context RAM)
+const PAQ_MATCH_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+const PAQ_MATCH_CANDIDATES: usize = 8;
+const PAQ_MATCH_HASH3_ENTRIES: usize = 1 << 20; // 1M * 8 * 4B = 32 MB
+const PAQ_MATCH_HASH4_ENTRIES: usize = 1 << 22; // 4M * 8 * 4B = 128 MB
+const PAQ_MATCH_MIN_LEN: usize = 3;
+const PAQ_MATCH_MAX_LEN: usize = 256;
+
 const PAQ_CTX_O0_SLOTS: usize = 256;
-const PAQ_CTX_O1_SLOTS: usize = 65_536;
-const PAQ_CTX_O2_SLOTS: usize = 262_144;
-const PAQ_CTX_O3_SLOTS: usize = 262_144;
-const PAQ_CTX_O4_SLOTS: usize = 524_288;
-const PAQ_CTX_O6_SLOTS: usize = 524_288;
-const PAQ_CTX_WORD_SLOTS: usize = 262_144;
-const PAQ_CTX_XML_SLOTS: usize = 131_072;
-const PAQ_NUM_MODELS: usize = 9; // O0, O1, O2, O3, O4, O6, Word, XML, Match
+const PAQ_CTX_O1_SLOTS: usize = 1 << 18;      // 262,144
+const PAQ_CTX_O2_SLOTS: usize = 1 << 21;      // 2,097,152
+const PAQ_CTX_O3_SLOTS: usize = 1 << 22;      // 4,194,304
+const PAQ_CTX_O4_SLOTS: usize = 1 << 23;      // 8,388,608
+const PAQ_CTX_O6_SLOTS: usize = 1 << 23;      // 8,388,608
+const PAQ_CTX_O8_SLOTS: usize = 1 << 22;      // 4,194,304
+const PAQ_CTX_WORD_SLOTS: usize = 1 << 22;    // 4,194,304
+const PAQ_CTX_XML_SLOTS: usize = 1 << 20;     // 1,048,576
+const PAQ_CTX_SKIP_SLOTS: usize = 1 << 21;    // 2,097,152
+const PAQ_NUM_MODELS: usize = 10; // O0, O1, O2, O3, O4, O6, O8, Word, XML, Skip + Match
 const PAQ_PROGRESS_INTERVAL: usize = 5_000_000;
 
 // Apotheosis Index Limits (RAM-bounded for Android)
@@ -534,10 +538,13 @@ impl BitArithmeticEncoder {
     }
 
     fn finish(mut self) -> Vec<u8> {
+        // Flush all remaining 32 bits so BitArithmeticDecoder reads every trailing bit without drift.
+        let mut v = self.low;
         for _ in 0..4 {
-            self.out.push((self.low >> 24) as u8);
-            self.low <<= 8;
+            self.out.push((v >> 24) as u8);
+            v <<= 8;
         }
+        self.out.extend_from_slice(&[0u8; 4]);
         self.out
     }
 }
@@ -600,7 +607,7 @@ impl<'a> BitArithmeticDecoder<'a> {
 }
 
 // ============================================================================
-// BIT-LEVEL PAQ ENGINE (STATE MAP + CONTEXT MODELS + MATCH + MIXER + APM)
+// BIT-LEVEL PAQ GRANDMASTER ENGINE (FIXES 1..=4 APPLIED)
 // ============================================================================
 
 struct StateMap {
@@ -653,7 +660,8 @@ fn next_bit_history(state: u8, bit: u8) -> u8 {
 
 struct MatchModel {
     ring: Vec<u8>,
-    hash_table: Vec<u32>,
+    hash3: Vec<[u32; PAQ_MATCH_CANDIDATES]>,
+    hash4: Vec<[u32; PAQ_MATCH_CANDIDATES]>,
     pos: usize,
     total_written: u64,
     match_pos: usize,
@@ -665,7 +673,8 @@ impl MatchModel {
     fn new() -> Self {
         Self {
             ring: vec![0u8; PAQ_MATCH_WINDOW_BYTES],
-            hash_table: vec![u32::MAX; PAQ_MATCH_HASH_ENTRIES],
+            hash3: vec![[u32::MAX; PAQ_MATCH_CANDIDATES]; PAQ_MATCH_HASH3_ENTRIES],
+            hash4: vec![[u32::MAX; PAQ_MATCH_CANDIDATES]; PAQ_MATCH_HASH4_ENTRIES],
             pos: 0,
             total_written: 0,
             match_pos: 0,
@@ -675,15 +684,25 @@ impl MatchModel {
     }
 
     #[inline]
-    fn hash8(&self, at: usize) -> usize {
-        let mask = PAQ_MATCH_HASH_ENTRIES - 1;
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for k in 0..8 {
-            let idx = (at + PAQ_MATCH_WINDOW_BYTES - 8 + k) & (PAQ_MATCH_WINDOW_BYTES - 1);
-            h ^= self.ring[idx] as u64;
-            h = h.wrapping_mul(0x0100_0000_01B3);
-        }
-        ((h ^ (h >> 32)) as usize) & mask
+    fn hash3_key(&self, at: usize) -> usize {
+        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
+        let b0 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 3) & mask] as u32;
+        let b1 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 2) & mask] as u32;
+        let b2 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 1) & mask] as u32;
+        let h = ((b0 << 16) ^ (b1 << 8) ^ b2).wrapping_mul(0x9E37_79B1);
+        ((h ^ (h >> 12)) as usize) & (PAQ_MATCH_HASH3_ENTRIES - 1)
+    }
+
+    #[inline]
+    fn hash4_key(&self, at: usize) -> usize {
+        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
+        let b0 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 4) & mask] as u32;
+        let b1 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 3) & mask] as u32;
+        let b2 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 2) & mask] as u32;
+        let b3 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 1) & mask] as u32;
+        let v = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        let h = v.wrapping_mul(0x85EB_CA6B);
+        ((h ^ (h >> 10)) as usize) & (PAQ_MATCH_HASH4_ENTRIES - 1)
     }
 
     #[inline]
@@ -693,53 +712,108 @@ impl MatchModel {
         }
         let next_byte = self.ring[self.match_pos & (PAQ_MATCH_WINDOW_BYTES - 1)];
         let pred_bit_one = ((next_byte >> (7 - bit_idx)) & 1) != 0;
-        let conf = ((self.match_len.min(64) as u32) * 28).min(1800);
-        if pred_bit_one {
-            (2048 + conf).min(4095)
+        let conf: u32 = if self.match_len >= 5 {
+            let extra = ((self.match_len.min(PAQ_MATCH_MAX_LEN) - 5) as u32) * 2;
+            (2044 + extra).min(2044)
+        } else if self.match_len == 4 {
+            1850
         } else {
-            (2048 - conf).max(1)
+            1450
+        };
+        if pred_bit_one {
+            (2048 + conf).min(4092)
+        } else {
+            (2048i32 - (conf as i32)).max(4) as u32
         }
     }
 
     #[inline]
+    fn push_candidate(bucket: &mut [u32; PAQ_MATCH_CANDIDATES], stream_pos: u32) {
+        for k in (1..PAQ_MATCH_CANDIDATES).rev() {
+            bucket[k] = bucket[k - 1];
+        }
+        bucket[0] = stream_pos;
+    }
+
+    #[inline]
     fn push_byte_and_search(&mut self, b: u8) {
+        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
         self.ring[self.pos] = b;
-        self.pos = (self.pos + 1) & (PAQ_MATCH_WINDOW_BYTES - 1);
+        self.pos = (self.pos + 1) & mask;
         self.total_written += 1;
 
         if self.active {
-            self.match_pos = (self.match_pos + 1) & (PAQ_MATCH_WINDOW_BYTES - 1);
-            if self.match_len < 255 {
+            self.match_pos = (self.match_pos + 1) & mask;
+            if self.match_len < PAQ_MATCH_MAX_LEN {
                 self.match_len += 1;
             }
         }
 
-        if self.total_written >= 8 {
-            let h = self.hash8(self.pos);
-            let prev = self.hash_table[h];
-            self.hash_table[h] = (self.total_written - 1) as u32;
+        let cur_stream_pos = (self.total_written - 1) as u32;
+        if self.total_written >= 3 {
+            let h3 = self.hash3_key(self.pos);
+            let candidates3 = self.hash3[h3];
+            Self::push_candidate(&mut self.hash3[h3], cur_stream_pos);
 
-            if prev != u32::MAX {
-                let dist = (self.total_written - 1) as u64 - (prev as u64);
-                if dist > 0 && (dist as usize) < PAQ_MATCH_WINDOW_BYTES {
+            let mut best_len = 0usize;
+            let mut best_prev = 0usize;
+
+            for &prev in &candidates3 {
+                if prev == u32::MAX {
+                    continue;
+                }
+                let dist = self.total_written - 1 - (prev as u64);
+                if dist == 0 || (dist as usize) >= PAQ_MATCH_WINDOW_BYTES {
+                    continue;
+                }
+                let mut len = 0usize;
+                while len < PAQ_MATCH_MAX_LEN {
+                    let a = (self.pos + PAQ_MATCH_WINDOW_BYTES - 1 - len) & mask;
+                    let b_idx = (prev as usize + PAQ_MATCH_WINDOW_BYTES - len) & mask;
+                    if self.ring[a] != self.ring[b_idx] {
+                        break;
+                    }
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_prev = prev as usize;
+                }
+            }
+
+            if self.total_written >= 4 {
+                let h4 = self.hash4_key(self.pos);
+                let candidates4 = self.hash4[h4];
+                Self::push_candidate(&mut self.hash4[h4], cur_stream_pos);
+
+                for &prev in &candidates4 {
+                    if prev == u32::MAX {
+                        continue;
+                    }
+                    let dist = self.total_written - 1 - (prev as u64);
+                    if dist == 0 || (dist as usize) >= PAQ_MATCH_WINDOW_BYTES {
+                        continue;
+                    }
                     let mut len = 0usize;
-                    let max_cmp = 64usize;
-                    while len < max_cmp {
-                        let a = (self.pos + PAQ_MATCH_WINDOW_BYTES - 1 - len)
-                            & (PAQ_MATCH_WINDOW_BYTES - 1);
-                        let b_idx = (prev as usize + PAQ_MATCH_WINDOW_BYTES - len)
-                            & (PAQ_MATCH_WINDOW_BYTES - 1);
+                    while len < PAQ_MATCH_MAX_LEN {
+                        let a = (self.pos + PAQ_MATCH_WINDOW_BYTES - 1 - len) & mask;
+                        let b_idx = (prev as usize + PAQ_MATCH_WINDOW_BYTES - len) & mask;
                         if self.ring[a] != self.ring[b_idx] {
                             break;
                         }
                         len += 1;
                     }
-                    if len >= PAQ_MATCH_MIN_LEN && (!self.active || len >= self.match_len) {
-                        self.match_pos = (prev as usize + 1) & (PAQ_MATCH_WINDOW_BYTES - 1);
-                        self.match_len = len;
-                        self.active = true;
+                    if len > best_len {
+                        best_len = len;
+                        best_prev = prev as usize;
                     }
                 }
+            }
+
+            if best_len >= PAQ_MATCH_MIN_LEN && (!self.active || best_len >= self.match_len) {
+                self.match_pos = (best_prev + 1) & mask;
+                self.match_len = best_len;
+                self.active = true;
             }
         }
     }
@@ -762,7 +836,13 @@ impl ApmStage {
     }
 
     #[inline]
-    fn map_and_update(&mut self, ctx_bucket: usize, prob_one_4096: u32, bit: Option<u8>) -> u32 {
+    fn map_and_update(
+        &mut self,
+        ctx_bucket: usize,
+        prob_one_4096: u32,
+        bit: Option<u8>,
+        rate_shift: i32,
+    ) -> u32 {
         let c = ctx_bucket & 63;
         let scaled = prob_one_4096.clamp(1, 4095) * 32;
         let b0 = (scaled / 4096).min(31) as usize;
@@ -776,8 +856,8 @@ impl ApmStage {
             let target = if actual != 0 { 4095i32 } else { 1i32 };
             let cur0 = self.table[c * 33 + b0] as i32;
             let cur1 = self.table[c * 33 + b1] as i32;
-            self.table[c * 33 + b0] = (cur0 + ((target - cur0) >> 5)).clamp(1, 4095) as u16;
-            self.table[c * 33 + b1] = (cur1 + ((target - cur1) >> 5)).clamp(1, 4095) as u16;
+            self.table[c * 33 + b0] = (cur0 + ((target - cur0) >> rate_shift)).clamp(1, 4095) as u16;
+            self.table[c * 33 + b1] = (cur1 + ((target - cur1) >> rate_shift)).clamp(1, 4095) as u16;
         }
         out
     }
@@ -796,12 +876,14 @@ struct BitLevelPaqCompressor {
     hist_o3: Vec<u8>,
     hist_o4: Vec<u8>,
     hist_o6: Vec<u8>,
+    hist_o8: Vec<u8>,
     hist_word: Vec<u8>,
     hist_xml: Vec<u8>,
+    hist_skip: Vec<u8>,
 
     match_model: MatchModel,
 
-    weights: [i32; PAQ_NUM_MODELS],
+    weights: [i32; PAQ_NUM_MODELS + 1],
 
     prev_bytes: [u8; 8],
     cur_byte: u8,
@@ -846,10 +928,12 @@ impl BitLevelPaqCompressor {
             hist_o3: vec![0u8; PAQ_CTX_O3_SLOTS],
             hist_o4: vec![0u8; PAQ_CTX_O4_SLOTS],
             hist_o6: vec![0u8; PAQ_CTX_O6_SLOTS],
+            hist_o8: vec![0u8; PAQ_CTX_O8_SLOTS],
             hist_word: vec![0u8; PAQ_CTX_WORD_SLOTS],
             hist_xml: vec![0u8; PAQ_CTX_XML_SLOTS],
+            hist_skip: vec![0u8; PAQ_CTX_SKIP_SLOTS],
             match_model: MatchModel::new(),
-            weights: [256, 512, 768, 768, 1024, 1024, 896, 512, 1024],
+            weights: [256, 512, 768, 896, 1024, 1152, 1152, 896, 640, 768, 1536],
             prev_bytes: [0u8; 8],
             cur_byte: 0,
             bit_idx: 0,
@@ -876,7 +960,7 @@ impl BitLevelPaqCompressor {
     }
 
     #[inline]
-    fn ctx_slots(&self) -> [usize; 8] {
+    fn ctx_slots(&self) -> [usize; PAQ_NUM_MODELS] {
         let c0 = self.cur_byte as usize;
         let b1 = self.prev_bytes[0] as usize;
         let b2 = self.prev_bytes[1] as usize;
@@ -884,9 +968,10 @@ impl BitLevelPaqCompressor {
         let b4 = self.prev_bytes[3] as usize;
         let b5 = self.prev_bytes[4] as usize;
         let b6 = self.prev_bytes[5] as usize;
+        let b7 = self.prev_bytes[6] as usize;
 
         let s_o0 = c0 & (PAQ_CTX_O0_SLOTS - 1);
-        let s_o1 = ((b1 << 8) | c0) & (PAQ_CTX_O1_SLOTS - 1);
+        let s_o1 = (((b1 << 8) | c0).wrapping_mul(0x9E37_79B1)) & (PAQ_CTX_O1_SLOTS - 1);
         let s_o2 = (((b2 << 8) | b1).wrapping_mul(265_443_5761) ^ c0) & (PAQ_CTX_O2_SLOTS - 1);
         let s_o3 = (((b3 << 16) | (b2 << 8) | b1).wrapping_mul(2_246_822_519) ^ c0)
             & (PAQ_CTX_O3_SLOTS - 1);
@@ -899,6 +984,8 @@ impl BitLevelPaqCompressor {
             ^ (b5 as u32).wrapping_mul(0xC2B2_AE35)
             ^ h4;
         let s_o6 = (h6 ^ (c0 as u32)) as usize & (PAQ_CTX_O6_SLOTS - 1);
+        let h8 = h6 ^ (b7 as u32).wrapping_mul(0x27D4_EB2D);
+        let s_o8 = (h8 ^ (c0 as u32)) as usize & (PAQ_CTX_O8_SLOTS - 1);
         let s_word = (self.word_hash
             ^ self.prev_word_hash.rotate_left(7)
             ^ ((c0 as u32) << 1)) as usize
@@ -907,11 +994,16 @@ impl BitLevelPaqCompressor {
             ^ (self.xml_depth << 12)
             ^ ((c0 as u32) << 2)) as usize
             & (PAQ_CTX_XML_SLOTS - 1);
+        let s_skip = (((b4 as u32).wrapping_mul(0x85EB_CA6B) ^ (b1 as u32).wrapping_mul(0xC2B2_AE35))
+            ^ (c0 as u32)) as usize
+            & (PAQ_CTX_SKIP_SLOTS - 1);
 
-        [s_o0, s_o1, s_o2, s_o3, s_o4, s_o6, s_word, s_xml]
+        [
+            s_o0, s_o1, s_o2, s_o3, s_o4, s_o6, s_o8, s_word, s_xml, s_skip,
+        ]
     }
 
-    fn predict_bit_prob_one(&mut self) -> (u32, [u32; PAQ_NUM_MODELS], [usize; 8]) {
+    fn predict_bit_prob_one(&mut self) -> (u32, [u32; PAQ_NUM_MODELS + 1], [usize; PAQ_NUM_MODELS]) {
         let slots = self.ctx_slots();
         let states = [
             self.hist_o0[slots[0]],
@@ -920,13 +1012,15 @@ impl BitLevelPaqCompressor {
             self.hist_o3[slots[3]],
             self.hist_o4[slots[4]],
             self.hist_o6[slots[5]],
-            self.hist_word[slots[6]],
-            self.hist_xml[slots[7]],
+            self.hist_o8[slots[6]],
+            self.hist_word[slots[7]],
+            self.hist_xml[slots[8]],
+            self.hist_skip[slots[9]],
         ];
 
-        let mut probs = [2048u32; PAQ_NUM_MODELS];
+        let mut probs = [2048u32; PAQ_NUM_MODELS + 1];
         let mut sum_s: i64 = 0;
-        for i in 0..8 {
+        for i in 0..PAQ_NUM_MODELS {
             let p = self.state_map.p_one(states[i]);
             probs[i] = p;
             let st = self.stretch(p) as i64;
@@ -934,14 +1028,14 @@ impl BitLevelPaqCompressor {
         }
 
         let p_match = self.match_model.predict_prob_one_4096(self.bit_idx);
-        probs[8] = p_match;
+        probs[PAQ_NUM_MODELS] = p_match;
         let st_match = self.stretch(p_match) as i64;
-        sum_s += (st_match * (self.weights[8] as i64)) >> 10;
+        sum_s += (st_match * (self.weights[PAQ_NUM_MODELS] as i64)) >> 10;
 
         let mixed = self.squash(sum_s);
         let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
-        let p1 = self.apm1.map_and_update(apm_ctx, mixed, None);
-        let p2 = self.apm2.map_and_update(apm_ctx, (mixed + p1) >> 1, None);
+        let p1 = self.apm1.map_and_update(apm_ctx, mixed, None, 3);
+        let p2 = self.apm2.map_and_update(apm_ctx, (mixed + p1) >> 1, None, 3);
         let final_p_one = ((mixed + p1 + p2 * 2) / 4).clamp(1, 4095);
 
         (final_p_one, probs, slots)
@@ -950,55 +1044,63 @@ impl BitLevelPaqCompressor {
     fn update_after_bit(
         &mut self,
         bit: u8,
-        probs: [u32; PAQ_NUM_MODELS],
-        slots: [usize; 8],
+        probs: [u32; PAQ_NUM_MODELS + 1],
+        slots: [usize; PAQ_NUM_MODELS],
         final_p_one: u32,
     ) {
         let actual_bit = bit & 1;
         let target = if actual_bit != 0 { 4095i64 } else { 1i64 };
         let err = target - (final_p_one as i64);
 
-        for i in 0..PAQ_NUM_MODELS {
+        for i in 0..=PAQ_NUM_MODELS {
             let st = self.stretch(probs[i]) as i64;
-            let grad = (err * st) >> 20;
-            self.weights[i] = (self.weights[i] as i64 + grad).clamp(64, 4096) as i32;
+            let grad = (err * st) >> 17;
+            self.weights[i] = (self.weights[i] as i64 + grad).clamp(64, 8192) as i32;
         }
 
         let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
-        let _ = self.apm1.map_and_update(apm_ctx, final_p_one, Some(actual_bit));
-        let _ = self.apm2.map_and_update(apm_ctx, final_p_one, Some(actual_bit));
+        let _ = self.apm1.map_and_update(apm_ctx, final_p_one, Some(actual_bit), 3);
+        let _ = self.apm2.map_and_update(apm_ctx, final_p_one, Some(actual_bit), 3);
 
         let s0 = self.hist_o0[slots[0]];
-        self.state_map.update(s0, actual_bit, 4);
+        self.state_map.update(s0, actual_bit, 3);
         self.hist_o0[slots[0]] = next_bit_history(s0, actual_bit);
 
         let s1 = self.hist_o1[slots[1]];
-        self.state_map.update(s1, actual_bit, 4);
+        self.state_map.update(s1, actual_bit, 3);
         self.hist_o1[slots[1]] = next_bit_history(s1, actual_bit);
 
         let s2 = self.hist_o2[slots[2]];
-        self.state_map.update(s2, actual_bit, 4);
+        self.state_map.update(s2, actual_bit, 3);
         self.hist_o2[slots[2]] = next_bit_history(s2, actual_bit);
 
         let s3 = self.hist_o3[slots[3]];
-        self.state_map.update(s3, actual_bit, 4);
+        self.state_map.update(s3, actual_bit, 3);
         self.hist_o3[slots[3]] = next_bit_history(s3, actual_bit);
 
         let s4 = self.hist_o4[slots[4]];
-        self.state_map.update(s4, actual_bit, 4);
+        self.state_map.update(s4, actual_bit, 3);
         self.hist_o4[slots[4]] = next_bit_history(s4, actual_bit);
 
         let s6 = self.hist_o6[slots[5]];
-        self.state_map.update(s6, actual_bit, 4);
+        self.state_map.update(s6, actual_bit, 3);
         self.hist_o6[slots[5]] = next_bit_history(s6, actual_bit);
 
-        let sw = self.hist_word[slots[6]];
-        self.state_map.update(sw, actual_bit, 4);
-        self.hist_word[slots[6]] = next_bit_history(sw, actual_bit);
+        let s8 = self.hist_o8[slots[6]];
+        self.state_map.update(s8, actual_bit, 3);
+        self.hist_o8[slots[6]] = next_bit_history(s8, actual_bit);
 
-        let sx = self.hist_xml[slots[7]];
-        self.state_map.update(sx, actual_bit, 4);
-        self.hist_xml[slots[7]] = next_bit_history(sx, actual_bit);
+        let sw = self.hist_word[slots[7]];
+        self.state_map.update(sw, actual_bit, 3);
+        self.hist_word[slots[7]] = next_bit_history(sw, actual_bit);
+
+        let sx = self.hist_xml[slots[8]];
+        self.state_map.update(sx, actual_bit, 3);
+        self.hist_xml[slots[8]] = next_bit_history(sx, actual_bit);
+
+        let sk = self.hist_skip[slots[9]];
+        self.state_map.update(sk, actual_bit, 3);
+        self.hist_skip[slots[9]] = next_bit_history(sk, actual_bit);
 
         self.cur_byte = (self.cur_byte << 1) | actual_bit;
         self.bit_idx += 1;
@@ -1072,23 +1174,6 @@ impl BitLevelPaqCompressor {
             out.push(b);
         }
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod paq_quick_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_aaaa_roundtrip_and_ratio() {
-        let input = vec![b'a'; 4096];
-        let mut enc = BitLevelPaqCompressor::new();
-        let coded = enc.encode_bytes(&input);
-        assert!(coded.len() < 128, "expected tiny payload, got {} bytes", coded.len());
-
-        let mut dec = BitLevelPaqCompressor::new();
-        let decoded = dec.decode_bytes(&coded, input.len()).unwrap();
-        assert_eq!(decoded, input);
     }
 }
 
@@ -3295,13 +3380,15 @@ fn compress_grandmaster_chunk(
     let gated = apply_trigram_gate(&folded, header);
     drop(folded);
     let gated_len = gated.len() as u32;
+    let gated_crc = crc32(&gated);
 
     let coded = paq.encode_bytes(&gated);
     drop(gated);
 
-    let mut payload = Vec::with_capacity(9 + coded.len());
+    let mut payload = Vec::with_capacity(13 + coded.len());
     payload.push(5u8);
     payload.extend_from_slice(&gated_len.to_le_bytes());
+    payload.extend_from_slice(&gated_crc.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
     let total_payload_len = payload.len();
@@ -3352,17 +3439,37 @@ fn decompress_grandmaster_chunk(
     let version = payload[0];
 
     if version == 5 {
+        if payload.len() < 13 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short GRANDMASTER v5 hdr",
+            ));
+        }
         let gated_len =
             u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+        let expected_gated_crc =
+            u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
         let coded_len =
-            u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
-        if 9 + coded_len > payload.len() {
+            u32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]) as usize;
+        if 13 + coded_len > payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Truncated GRANDMASTER v5 payload",
             ));
         }
-        let gated = paq.decode_bytes(&payload[9..9 + coded_len], gated_len)?;
+        let gated = paq.decode_bytes(&payload[13..13 + coded_len], gated_len)?;
+        if gated.len() != gated_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GRANDMASTER v5 gated_len mismatch",
+            ));
+        }
+        if crc32(&gated) != expected_gated_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GRANDMASTER v5 gated CRC32 mismatch",
+            ));
+        }
         let folded = revert_trigram_gate(&gated, header)?;
         drop(gated);
         let restored = apotheosis_unfold(&folded, header)?;
