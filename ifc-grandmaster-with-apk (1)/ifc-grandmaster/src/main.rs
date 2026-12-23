@@ -2815,35 +2815,26 @@ fn compress_grandmaster_chunk(
     mixer: &mut ContextMixer6Head,
 ) -> CompressedChunk {
     eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // الخطوة 1/3: ترتيب الصفحات بدون نسخ إضافي
+    // الخطوة 1/2: الترميز بالقاموس العالمي مباشرة من raw (32 MiB)
     let t1 = Instant::now();
-    let (reordered, perm, page_count) = reorder_pages_in_chunk_zero_copy(raw);
+    eprintln!("[GM Step 1/2] Starting tokenize...");
+    let _ = std::io::stderr().flush();
+    let tokens = grandmaster_tokenize(raw, gm_dict);
+    let token_count = tokens.len();
     eprintln!(
-        "[GM Step 1/3] Reordered {} pages in {:.2}s",
-        page_count,
+        "[GM Step 1/2] Tokenized to {} tokens in {:.2}s",
+        token_count,
         t1.elapsed().as_secs_f64()
     );
     let _ = std::io::stderr().flush();
 
-    // الخطوة 2/3: الترميز بالقاموس العالمي (32,768 عبارة) وتحرير reordered فوراً
+    // الخطوة 2/2: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
     let t2 = Instant::now();
-    let tokens = grandmaster_tokenize(&reordered, gm_dict);
-    let token_count = tokens.len();
-    drop(reordered);
-    eprintln!(
-        "[GM Step 2/3] Tokenized to {} tokens in {:.2}s",
-        token_count,
-        t2.elapsed().as_secs_f64()
-    );
-    let _ = std::io::stderr().flush();
-
-    // الخطوة 3/3: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
-    let t3 = Instant::now();
     let mut tok_bytes = Vec::with_capacity(token_count * 2);
     for &t in &tokens {
         tok_bytes.extend_from_slice(&t.to_le_bytes());
@@ -2851,8 +2842,10 @@ fn compress_grandmaster_chunk(
     drop(tokens);
 
     let tok_byte_len = tok_bytes.len() as u32;
-    let t_bwt = Instant::now();
-    eprintln!("[GM Step 3a] Starting BWT on {} bytes...", tok_bytes.len());
+    eprintln!(
+        "[GM Step 2/2] Starting BWT+Neural on {} bytes...",
+        tok_bytes.len()
+    );
     let _ = std::io::stderr().flush();
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
@@ -2870,33 +2863,21 @@ fn compress_grandmaster_chunk(
     drop(rle);
 
     let rle_byte_len = rle_bytes.len() as u32;
-    eprintln!(
-        "[GM Step 3b] BWT finished in {:.2}s. Starting Neural+Range encoding...",
-        t_bwt.elapsed().as_secs_f64()
-    );
-    let _ = std::io::stderr().flush();
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
 
     let comp_len = coded.len();
     eprintln!(
-        "[GM Step 3/3] BWT+Encoded to {} bytes in {:.2}s",
+        "[GM Step 2/2] Compressed to {} bytes in {:.2}s",
         comp_len,
-        t3.elapsed().as_secs_f64()
+        t2.elapsed().as_secs_f64()
     );
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
 
-    let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
-    let mut payload = Vec::with_capacity(17 + perm_bytes + coded.len());
-    payload.push(if perm.is_some() { 1u8 } else { 0u8 });
+    let mut payload = Vec::with_capacity(13 + coded.len());
+    payload.push(0u8);
     payload.extend_from_slice(&tok_byte_len.to_le_bytes());
     payload.extend_from_slice(&primary_idx.to_le_bytes());
-    if let Some(p) = perm {
-        payload.extend_from_slice(&(p.len() as u32).to_le_bytes());
-        for idx in p {
-            payload.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
     payload.extend_from_slice(&rle_byte_len.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
@@ -2911,7 +2892,7 @@ fn compress_grandmaster_chunk(
         total_payload_len,
         t_total.elapsed().as_secs_f64()
     );
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
 
     if payload.len() >= raw.len() {
         return CompressedChunk {
@@ -2947,7 +2928,7 @@ fn decompress_grandmaster_chunk(
     let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let mut off = 9usize;
 
-    let perm = if has_perm {
+    if has_perm {
         if off + 4 > payload.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm len"));
         }
@@ -2964,15 +2945,8 @@ fn decompress_grandmaster_chunk(
                 "Short perm table",
             ));
         }
-        let mut p = Vec::with_capacity(plen);
-        for _ in 0..plen {
-            p.push(u16::from_le_bytes([payload[off], payload[off + 1]]));
-            off += 2;
-        }
-        Some(p)
-    } else {
-        None
-    };
+        off += plen * 2;
+    }
 
     if off + 8 > payload.len() {
         return Err(io::Error::new(
@@ -3007,7 +2981,7 @@ fn decompress_grandmaster_chunk(
         ));
     }
 
-    // عكس الخطوة 3/3: RangeDecode + wfc_rle0_decode + bwt_decode
+    // عكس الخطوة 2/2: RangeDecode + wfc_rle0_decode + bwt_decode
     let mut rle_bytes =
         grandmaster_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, mixer)?;
     rle_bytes.truncate(rle_byte_len);
@@ -3024,22 +2998,16 @@ fn decompress_grandmaster_chunk(
     let tok_bytes = bwt_decode(&bwt_col, primary_idx)?;
     drop(bwt_col);
 
-    // عكس الخطوة 2/3: grandmaster_untokenize
+    // عكس الخطوة 1/2: grandmaster_untokenize مباشرة كناتج نهائي للكتلة
     let tokens: Vec<u16> = tok_bytes
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     drop(tok_bytes);
 
-    let reordered = grandmaster_untokenize(&tokens, gm_dict)?;
+    let restored = grandmaster_untokenize(&tokens, gm_dict)?;
     drop(tokens);
 
-    // عكس الخطوة 1/3: استعادة ترتيب الصفحات
-    let restored = if let Some(p) = perm {
-        restore_pages_order(&reordered, &p)?
-    } else {
-        reordered
-    };
     if restored.len() != orig_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
