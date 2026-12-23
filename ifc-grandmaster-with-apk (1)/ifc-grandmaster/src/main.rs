@@ -386,14 +386,26 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
-    if needle.is_empty() || start + needle.len() > haystack.len() {
+    if needle.is_empty() {
+        return Some(start);
+    }
+    if start >= haystack.len() || haystack.len() - start < needle.len() {
         return None;
     }
-    haystack[start..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| start + p)
+    let first = needle[0];
+    let end_limit = haystack.len() - needle.len();
+    let mut pos = start;
+    while pos <= end_limit {
+        let rel = haystack[pos..=end_limit].iter().position(|&b| b == first)?;
+        pos += rel;
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
 }
 
 // ============================================================================
