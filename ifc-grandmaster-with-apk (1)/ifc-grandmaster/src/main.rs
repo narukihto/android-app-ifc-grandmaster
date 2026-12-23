@@ -62,6 +62,7 @@ const IO_BUF_SIZE: usize = 256 * 1024;
 const VERIFY_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
 const GM_DICT_MAX_ENTRIES: usize = 32_768;
+const GM_DICT_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 const GM_FREQ_CAP: usize = 1_500_000;
 const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
 const GM_TOKEN_MAX_CANDIDATES: usize = 16;
@@ -589,6 +590,8 @@ fn insert_bounded_freq(freq: &mut HashMap<Vec<u8>, u32>, key: &[u8]) {
 }
 
 fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<GrandmasterDict>> {
+    eprintln!("[GM Init] Scanning dictionary...");
+    let t_dict = Instant::now();
     if file_size < 4096 {
         return Ok(None);
     }
@@ -596,6 +599,7 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
     let mut freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
     let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
     let mut carry: Vec<u8> = Vec::with_capacity(8192);
+    let mut sampled_bytes = 0usize;
 
     let seed_phrases: &[&[u8]] = &[
         b" of the ",
@@ -606,10 +610,15 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
     ];
 
     loop {
-        let n = stream.read(&mut chunk)?;
+        if sampled_bytes >= GM_DICT_SAMPLE_BYTES {
+            break;
+        }
+        let to_read = chunk.len().min(GM_DICT_SAMPLE_BYTES - sampled_bytes);
+        let n = stream.read(&mut chunk[..to_read])?;
         if n == 0 {
             break;
         }
+        sampled_bytes += n;
         carry.extend_from_slice(&chunk[..n]);
 
         let mut word_spans: Vec<(usize, usize)> = Vec::with_capacity(2048);
@@ -691,7 +700,13 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
     });
     ranked.truncate(GM_DICT_MAX_ENTRIES);
     let entries: Vec<Vec<u8>> = ranked.into_iter().map(|(w, _, _)| w).collect();
-    Ok(Some(GrandmasterDict::build(entries)))
+    let dict = GrandmasterDict::build(entries);
+    eprintln!(
+        "[GM Init] Dictionary built ({} entries) in {:.2}s. Starting chunks...",
+        dict.entries.len(),
+        t_dict.elapsed().as_secs_f64()
+    );
+    Ok(Some(dict))
 }
 
 #[inline]
@@ -2756,6 +2771,7 @@ fn compress_grandmaster_chunk(
     sais_sem: &SaisSemaphore,
     mixer: &mut ContextMixer4Head,
 ) -> CompressedChunk {
+    eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
