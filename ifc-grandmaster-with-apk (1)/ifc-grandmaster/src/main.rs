@@ -52,7 +52,7 @@ const GRANDMASTER_MODE_BIT: u8 = 0x10;
 // Chunking & RAM Caps (strict mobile heap budget)
 const CHUNK_SIZE_STD: usize = 8 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
-const CHUNK_SIZE_GRANDMASTER: usize = 128 * 1024 * 1024;
+const CHUNK_SIZE_GRANDMASTER: usize = 64 * 1024 * 1024;
 const BWT_BLOCK_SIZE_STD: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
@@ -1176,6 +1176,7 @@ fn reorder_pages_in_chunk_gm(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
 }
 
 fn reorder_pages_in_chunk_zero_copy(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
+    let t1 = Instant::now();
     let mut spans: Vec<PageSpan> = Vec::new();
     let mut cursor = 0usize;
     while let Some(p_start) = find_subslice(raw, b"<page>", cursor) {
@@ -1203,6 +1204,12 @@ fn reorder_pages_in_chunk_zero_copy(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, u
     }
 
     spans.sort_unstable_by_key(|p| p.simhash);
+
+    eprintln!(
+        "[GM Step 1/4] Reordered {} pages in {:.2}s",
+        page_count,
+        t1.elapsed().as_secs_f64()
+    );
 
     let mut out = Vec::with_capacity(raw.len());
     let mut perm = Vec::with_capacity(page_count);
