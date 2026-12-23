@@ -75,32 +75,18 @@ const GM_ESC_BYTE: u8 = 0x1E;
 const GM_TIER1_BASE: u8 = 0x80;
 const GM_TIER1_COUNT: usize = 128;
 const GM_TIER2_BASE: u8 = 0xC0;
-const GM_TIER2_HIGH_SPAN: usize = 63;
 const GM_FOLD_TAG_TS: u8 = 0x01;
 const GM_FOLD_TAG_ID: u8 = 0x02;
 const GM_FOLD_MAX_SCAN: usize = 64;
 const GM_LINK_MAX_SCAN: usize = 260;
 
-// Bit-Level PAQ Grandmaster Constants (128 MiB Match Window + ~1.5 GB Context RAM)
-const PAQ_MATCH_WINDOW_BYTES: usize = 128 * 1024 * 1024;
-const PAQ_MATCH_CANDIDATES: usize = 8;
-const PAQ_MATCH_HASH3_ENTRIES: usize = 1 << 20; // 1M * 8 * 4B = 32 MB
-const PAQ_MATCH_HASH4_ENTRIES: usize = 1 << 22; // 4M * 8 * 4B = 128 MB
-const PAQ_MATCH_MIN_LEN: usize = 3;
-const PAQ_MATCH_MAX_LEN: usize = 256;
-
-const PAQ_CTX_O0_SLOTS: usize = 256;
-const PAQ_CTX_O1_SLOTS: usize = 1 << 18;      // 262,144
-const PAQ_CTX_O2_SLOTS: usize = 1 << 21;      // 2,097,152
-const PAQ_CTX_O3_SLOTS: usize = 1 << 22;      // 4,194,304
-const PAQ_CTX_O4_SLOTS: usize = 1 << 23;      // 8,388,608
-const PAQ_CTX_O6_SLOTS: usize = 1 << 23;      // 8,388,608
-const PAQ_CTX_O8_SLOTS: usize = 1 << 22;      // 4,194,304
-const PAQ_CTX_WORD_SLOTS: usize = 1 << 22;    // 4,194,304
-const PAQ_CTX_XML_SLOTS: usize = 1 << 20;     // 1,048,576
-const PAQ_CTX_SKIP_SLOTS: usize = 1 << 21;    // 2,097,152
-const PAQ_NUM_MODELS: usize = 10; // O0, O1, O2, O3, O4, O6, O8, Word, XML, Skip + Match
-const PAQ_PROGRESS_INTERVAL: usize = 5_000_000;
+// GrandmasterByteEngine Constants (IFC-Grandmaster v7.0 Byte-Level Range Coder + 64 MiB Continuous Match)
+const GM_BYTE_MAX_HASH_ENTRIES: usize = 2_097_152;
+const GM_MATCH_WINDOW_BYTES: usize = 64 * 1024 * 1024;
+const GM_MATCH_CANDIDATES: usize = 8;
+const GM_MATCH_MIN_LEN: usize = 4;
+const GM_MATCH_MAX_LEN: usize = 256;
+const GM_BYTE_PROGRESS_INTERVAL: usize = 5_000_000;
 
 // Apotheosis Index Limits (RAM-bounded for Android)
 const APOTHEOSIS_MAX_TITLES: usize = 65_536;
@@ -499,681 +485,322 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// 32-BIT BINARY ARITHMETIC CODER (UNIFIED p = P(bit == 1), SCALE: 1..=4095)
+// GRANDMASTER BYTE ENGINE (IFC-GRANDMASTER v7.0 64-BIT BYTE RANGE CODER)
 // ============================================================================
-
-struct BitArithmeticEncoder {
-    low: u32,
-    high: u32,
-    out: Vec<u8>,
-}
-
-impl BitArithmeticEncoder {
-    fn new() -> Self {
-        Self {
-            low: 0,
-            high: 0xFFFF_FFFF,
-            out: Vec::with_capacity(1024 * 1024),
-        }
-    }
-
-    #[inline]
-    fn encode_bit(&mut self, bit: u8, prob_one_4096: u32) {
-        let p1 = prob_one_4096.clamp(1, 4095) as u64;
-        let p0 = 4096u64 - p1;
-        let range = (self.high - self.low) as u64;
-        let mid = self.low + (((range * p0) >> 12) as u32).min(self.high - self.low - 1);
-
-        if bit == 0 {
-            self.high = mid;
-        } else {
-            self.low = mid + 1;
-        }
-
-        while ((self.low ^ self.high) & 0xFF00_0000) == 0 {
-            self.out.push((self.low >> 24) as u8);
-            self.low <<= 8;
-            self.high = (self.high << 8) | 0xFF;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        // Flush all remaining 32 bits so BitArithmeticDecoder reads every trailing bit without drift.
-        let mut v = self.low;
-        for _ in 0..4 {
-            self.out.push((v >> 24) as u8);
-            v <<= 8;
-        }
-        self.out.extend_from_slice(&[0u8; 4]);
-        self.out
-    }
-}
-
-struct BitArithmeticDecoder<'a> {
-    low: u32,
-    high: u32,
-    code: u32,
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitArithmeticDecoder<'a> {
-    fn new(buf: &'a [u8]) -> io::Result<Self> {
-        if buf.len() < 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Short BitArithmeticDecoder stream",
-            ));
-        }
-        let code = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        Ok(Self {
-            low: 0,
-            high: 0xFFFF_FFFF,
-            code,
-            buf,
-            pos: 4,
-        })
-    }
-
-    #[inline]
-    fn decode_bit(&mut self, prob_one_4096: u32) -> u8 {
-        let p1 = prob_one_4096.clamp(1, 4095) as u64;
-        let p0 = 4096u64 - p1;
-        let range = (self.high - self.low) as u64;
-        let mid = self.low + (((range * p0) >> 12) as u32).min(self.high - self.low - 1);
-
-        let bit = if self.code <= mid {
-            self.high = mid;
-            0u8
-        } else {
-            self.low = mid + 1;
-            1u8
-        };
-
-        while ((self.low ^ self.high) & 0xFF00_0000) == 0 {
-            self.low <<= 8;
-            self.high = (self.high << 8) | 0xFF;
-            let next_b = if self.pos < self.buf.len() {
-                let v = self.buf[self.pos];
-                self.pos += 1;
-                v
-            } else {
-                0
-            };
-            self.code = (self.code << 8) | (next_b as u32);
-        }
-        bit
-    }
-}
-
-// ============================================================================
-// BIT-LEVEL PAQ GRANDMASTER ENGINE (FIXES 1..=4 APPLIED)
-// ============================================================================
-
-struct StateMap {
-    table: Vec<u16>,
-}
-
-impl StateMap {
-    fn new() -> Self {
-        let mut table = vec![2048u16; 256];
-        for s in 0..256 {
-            let n0 = (s >> 1) as f64;
-            let n1 = (s & 1) as f64;
-            let p_one = if n0 + n1 == 0.0 {
-                0.5
-            } else {
-                (n1 + 0.5) / (n0 + n1 + 1.0)
-            };
-            table[s] = ((p_one * 4094.0) as u16).clamp(1, 4095);
-        }
-        Self { table }
-    }
-
-    #[inline]
-    fn p_one(&self, state: u8) -> u32 {
-        self.table[state as usize] as u32
-    }
-
-    #[inline]
-    fn update(&mut self, state: u8, bit: u8, rate_shift: u32) {
-        let cur = self.table[state as usize] as i32;
-        let target = if bit != 0 { 4095i32 } else { 1i32 };
-        let delta = (target - cur) >> rate_shift;
-        self.table[state as usize] = (cur + delta).clamp(1, 4095) as u16;
-    }
-}
 
 #[inline]
-fn next_bit_history(state: u8, bit: u8) -> u8 {
-    if state < 16 {
-        ((state << 1) | (bit & 1)).max(1)
-    } else {
-        let shifted = state >> 1;
-        if bit != 0 {
-            shifted | 0x80
-        } else {
-            shifted & 0x7F
-        }
+fn gm_deterministic_hash(history: &[u8], order: usize) -> u64 {
+    if order == 0 {
+        return 0;
     }
+    let mut h = 14_695_981_039_346_656_037u64;
+    let start = history.len().saturating_sub(order);
+    for &b in &history[start..] {
+        h ^= b as u64;
+        h = h.wrapping_mul(1_099_511_628_211u64);
+    }
+    h
 }
 
-struct MatchModel {
-    ring: Vec<u8>,
-    hash3: Vec<[u32; PAQ_MATCH_CANDIDATES]>,
-    hash4: Vec<[u32; PAQ_MATCH_CANDIDATES]>,
-    pos: usize,
-    total_written: u64,
-    match_pos: usize,
-    match_len: usize,
-    active: bool,
-}
-
-impl MatchModel {
-    fn new() -> Self {
-        Self {
-            ring: vec![0u8; PAQ_MATCH_WINDOW_BYTES],
-            hash3: vec![[u32::MAX; PAQ_MATCH_CANDIDATES]; PAQ_MATCH_HASH3_ENTRIES],
-            hash4: vec![[u32::MAX; PAQ_MATCH_CANDIDATES]; PAQ_MATCH_HASH4_ENTRIES],
-            pos: 0,
-            total_written: 0,
-            match_pos: 0,
-            match_len: 0,
-            active: false,
-        }
-    }
-
-    #[inline]
-    fn hash3_key(&self, at: usize) -> usize {
-        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
-        let b0 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 3) & mask] as u32;
-        let b1 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 2) & mask] as u32;
-        let b2 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 1) & mask] as u32;
-        let h = ((b0 << 16) ^ (b1 << 8) ^ b2).wrapping_mul(0x9E37_79B1);
-        ((h ^ (h >> 12)) as usize) & (PAQ_MATCH_HASH3_ENTRIES - 1)
-    }
-
-    #[inline]
-    fn hash4_key(&self, at: usize) -> usize {
-        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
-        let b0 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 4) & mask] as u32;
-        let b1 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 3) & mask] as u32;
-        let b2 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 2) & mask] as u32;
-        let b3 = self.ring[(at + PAQ_MATCH_WINDOW_BYTES - 1) & mask] as u32;
-        let v = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
-        let h = v.wrapping_mul(0x85EB_CA6B);
-        ((h ^ (h >> 10)) as usize) & (PAQ_MATCH_HASH4_ENTRIES - 1)
-    }
-
-    #[inline]
-    fn predict_prob_one_4096(&self, bit_idx: u8) -> u32 {
-        if !self.active || self.match_len < PAQ_MATCH_MIN_LEN {
-            return 2048;
-        }
-        let next_byte = self.ring[self.match_pos & (PAQ_MATCH_WINDOW_BYTES - 1)];
-        let pred_bit_one = ((next_byte >> (7 - bit_idx)) & 1) != 0;
-        let conf: u32 = if self.match_len >= 5 {
-            let extra = ((self.match_len.min(PAQ_MATCH_MAX_LEN) - 5) as u32) * 2;
-            (2044 + extra).min(2044)
-        } else if self.match_len == 4 {
-            1850
-        } else {
-            1450
-        };
-        if pred_bit_one {
-            (2048 + conf).min(4092)
-        } else {
-            (2048i32 - (conf as i32)).max(4) as u32
-        }
-    }
-
-    #[inline]
-    fn push_candidate(bucket: &mut [u32; PAQ_MATCH_CANDIDATES], stream_pos: u32) {
-        for k in (1..PAQ_MATCH_CANDIDATES).rev() {
-            bucket[k] = bucket[k - 1];
-        }
-        bucket[0] = stream_pos;
-    }
-
-    #[inline]
-    fn push_byte_and_search(&mut self, b: u8) {
-        let mask = PAQ_MATCH_WINDOW_BYTES - 1;
-        self.ring[self.pos] = b;
-        self.pos = (self.pos + 1) & mask;
-        self.total_written += 1;
-
-        if self.active {
-            self.match_pos = (self.match_pos + 1) & mask;
-            if self.match_len < PAQ_MATCH_MAX_LEN {
-                self.match_len += 1;
-            }
-        }
-
-        let cur_stream_pos = (self.total_written - 1) as u32;
-        if self.total_written >= 3 {
-            let h3 = self.hash3_key(self.pos);
-            let candidates3 = self.hash3[h3];
-            Self::push_candidate(&mut self.hash3[h3], cur_stream_pos);
-
-            let mut best_len = 0usize;
-            let mut best_prev = 0usize;
-
-            for &prev in &candidates3 {
-                if prev == u32::MAX {
-                    continue;
-                }
-                let dist = self.total_written - 1 - (prev as u64);
-                if dist == 0 || (dist as usize) >= PAQ_MATCH_WINDOW_BYTES {
-                    continue;
-                }
-                let mut len = 0usize;
-                while len < PAQ_MATCH_MAX_LEN {
-                    let a = (self.pos + PAQ_MATCH_WINDOW_BYTES - 1 - len) & mask;
-                    let b_idx = (prev as usize + PAQ_MATCH_WINDOW_BYTES - len) & mask;
-                    if self.ring[a] != self.ring[b_idx] {
-                        break;
-                    }
-                    len += 1;
-                }
-                if len > best_len {
-                    best_len = len;
-                    best_prev = prev as usize;
-                }
-            }
-
-            if self.total_written >= 4 {
-                let h4 = self.hash4_key(self.pos);
-                let candidates4 = self.hash4[h4];
-                Self::push_candidate(&mut self.hash4[h4], cur_stream_pos);
-
-                for &prev in &candidates4 {
-                    if prev == u32::MAX {
-                        continue;
-                    }
-                    let dist = self.total_written - 1 - (prev as u64);
-                    if dist == 0 || (dist as usize) >= PAQ_MATCH_WINDOW_BYTES {
-                        continue;
-                    }
-                    let mut len = 0usize;
-                    while len < PAQ_MATCH_MAX_LEN {
-                        let a = (self.pos + PAQ_MATCH_WINDOW_BYTES - 1 - len) & mask;
-                        let b_idx = (prev as usize + PAQ_MATCH_WINDOW_BYTES - len) & mask;
-                        if self.ring[a] != self.ring[b_idx] {
-                            break;
-                        }
-                        len += 1;
-                    }
-                    if len > best_len {
-                        best_len = len;
-                        best_prev = prev as usize;
-                    }
-                }
-            }
-
-            if best_len >= PAQ_MATCH_MIN_LEN && (!self.active || best_len >= self.match_len) {
-                self.match_pos = (best_prev + 1) & mask;
-                self.match_len = best_len;
-                self.active = true;
-            }
-        }
-    }
-}
-
-struct ApmStage {
-    table: Vec<u16>,
-}
-
-impl ApmStage {
-    fn new() -> Self {
-        let mut table = vec![0u16; 64 * 33];
-        for c in 0..64 {
-            for b in 0..33 {
-                let p = ((b * 4096) / 32).clamp(1, 4095) as u16;
-                table[c * 33 + b] = p;
-            }
-        }
-        Self { table }
-    }
-
-    #[inline]
-    fn map_and_update(
-        &mut self,
-        ctx_bucket: usize,
-        prob_one_4096: u32,
-        bit: Option<u8>,
-        rate_shift: i32,
-    ) -> u32 {
-        let c = ctx_bucket & 63;
-        let scaled = prob_one_4096.clamp(1, 4095) * 32;
-        let b0 = (scaled / 4096).min(31) as usize;
-        let b1 = b0 + 1;
-        let frac = scaled % 4096;
-        let p0 = self.table[c * 33 + b0] as u64;
-        let p1 = self.table[c * 33 + b1] as u64;
-        let out = (((p0 * (4096 - frac as u64) + p1 * (frac as u64)) >> 12) as u32).clamp(1, 4095);
-
-        if let Some(actual) = bit {
-            let target = if actual != 0 { 4095i32 } else { 1i32 };
-            let cur0 = self.table[c * 33 + b0] as i32;
-            let cur1 = self.table[c * 33 + b1] as i32;
-            self.table[c * 33 + b0] = (cur0 + ((target - cur0) >> rate_shift)).clamp(1, 4095) as u16;
-            self.table[c * 33 + b1] = (cur1 + ((target - cur1) >> rate_shift)).clamp(1, 4095) as u16;
-        }
-        out
-    }
-}
-
-struct BitLevelPaqCompressor {
-    stretch_lut: [i32; 4096],
-    squash_lut: [u16; 4096],
-    state_map: StateMap,
-    apm1: ApmStage,
-    apm2: ApmStage,
-
-    hist_o0: Vec<u8>,
-    hist_o1: Vec<u8>,
-    hist_o2: Vec<u8>,
-    hist_o3: Vec<u8>,
-    hist_o4: Vec<u8>,
-    hist_o6: Vec<u8>,
-    hist_o8: Vec<u8>,
-    hist_word: Vec<u8>,
-    hist_xml: Vec<u8>,
-    hist_skip: Vec<u8>,
-
-    match_model: MatchModel,
-
-    weights: [i32; PAQ_NUM_MODELS + 1],
-
-    prev_bytes: [u8; 8],
-    cur_byte: u8,
-    bit_idx: u8,
-    word_hash: u32,
-    prev_word_hash: u32,
-    xml_tag_hash: u32,
-    xml_depth: u32,
-    in_xml_tag: bool,
-    xml_buf: u32,
-
+struct GrandmasterByteEngine {
+    models: Vec<HashMap<u64, [u32; 256]>>,
+    match_table: HashMap<u32, Vec<usize>>,
+    history: Vec<u8>,
     bytes_processed: u64,
     last_progress_mark: u64,
 }
 
-impl BitLevelPaqCompressor {
+impl GrandmasterByteEngine {
     fn new() -> Self {
-        let mut stretch_lut = [0i32; 4096];
-        for i in 1..4096 {
-            let p = (i as f64) / 4096.0;
-            let s = (p / (1.0 - p)).ln() * 512.0;
-            stretch_lut[i] = (s.round() as i32).clamp(-2047, 2047);
+        let mut models = Vec::with_capacity(8);
+        for _ in 0..8 {
+            models.push(HashMap::with_capacity(65_536));
         }
-        stretch_lut[0] = -2047;
-
-        let mut squash_lut = [2048u16; 4096];
-        for i in 0..4096 {
-            let x = ((i as f64) - 2048.0) / 512.0;
-            let p = 1.0 / (1.0 + (-x).exp());
-            squash_lut[i] = ((p * 4094.0) as u16).clamp(1, 4095);
-        }
-
         Self {
-            stretch_lut,
-            squash_lut,
-            state_map: StateMap::new(),
-            apm1: ApmStage::new(),
-            apm2: ApmStage::new(),
-            hist_o0: vec![0u8; PAQ_CTX_O0_SLOTS],
-            hist_o1: vec![0u8; PAQ_CTX_O1_SLOTS],
-            hist_o2: vec![0u8; PAQ_CTX_O2_SLOTS],
-            hist_o3: vec![0u8; PAQ_CTX_O3_SLOTS],
-            hist_o4: vec![0u8; PAQ_CTX_O4_SLOTS],
-            hist_o6: vec![0u8; PAQ_CTX_O6_SLOTS],
-            hist_o8: vec![0u8; PAQ_CTX_O8_SLOTS],
-            hist_word: vec![0u8; PAQ_CTX_WORD_SLOTS],
-            hist_xml: vec![0u8; PAQ_CTX_XML_SLOTS],
-            hist_skip: vec![0u8; PAQ_CTX_SKIP_SLOTS],
-            match_model: MatchModel::new(),
-            weights: [256, 512, 768, 896, 1024, 1152, 1152, 896, 640, 768, 1536],
-            prev_bytes: [0u8; 8],
-            cur_byte: 0,
-            bit_idx: 0,
-            word_hash: 0,
-            prev_word_hash: 0,
-            xml_tag_hash: 0,
-            xml_depth: 0,
-            in_xml_tag: false,
-            xml_buf: 0,
+            models,
+            match_table: HashMap::with_capacity(65_536),
+            history: Vec::with_capacity(GM_MATCH_WINDOW_BYTES.min(16 * 1024 * 1024)),
             bytes_processed: 0,
             last_progress_mark: 0,
         }
     }
 
-    #[inline]
-    fn stretch(&self, p_one_4096: u32) -> i32 {
-        self.stretch_lut[(p_one_4096 as usize).min(4095)]
-    }
-
-    #[inline]
-    fn squash(&self, x: i64) -> u32 {
-        let idx = (x + 2048).clamp(0, 4095) as usize;
-        self.squash_lut[idx] as u32
-    }
-
-    #[inline]
-    fn ctx_slots(&self) -> [usize; PAQ_NUM_MODELS] {
-        let c0 = self.cur_byte as usize;
-        let b1 = self.prev_bytes[0] as usize;
-        let b2 = self.prev_bytes[1] as usize;
-        let b3 = self.prev_bytes[2] as usize;
-        let b4 = self.prev_bytes[3] as usize;
-        let b5 = self.prev_bytes[4] as usize;
-        let b6 = self.prev_bytes[5] as usize;
-        let b7 = self.prev_bytes[6] as usize;
-
-        let s_o0 = c0 & (PAQ_CTX_O0_SLOTS - 1);
-        let s_o1 = (((b1 << 8) | c0).wrapping_mul(0x9E37_79B1)) & (PAQ_CTX_O1_SLOTS - 1);
-        let s_o2 = (((b2 << 8) | b1).wrapping_mul(265_443_5761) ^ c0) & (PAQ_CTX_O2_SLOTS - 1);
-        let s_o3 = (((b3 << 16) | (b2 << 8) | b1).wrapping_mul(2_246_822_519) ^ c0)
-            & (PAQ_CTX_O3_SLOTS - 1);
-        let h4 = (b4 as u32)
-            .wrapping_mul(0x9E37_79B1)
-            .wrapping_add(((b3 << 16) | (b2 << 8) | b1) as u32);
-        let s_o4 = (h4 ^ (c0 as u32)) as usize & (PAQ_CTX_O4_SLOTS - 1);
-        let h6 = (b6 as u32)
-            .wrapping_mul(0x85EB_CA6B)
-            ^ (b5 as u32).wrapping_mul(0xC2B2_AE35)
-            ^ h4;
-        let s_o6 = (h6 ^ (c0 as u32)) as usize & (PAQ_CTX_O6_SLOTS - 1);
-        let h8 = h6 ^ (b7 as u32).wrapping_mul(0x27D4_EB2D);
-        let s_o8 = (h8 ^ (c0 as u32)) as usize & (PAQ_CTX_O8_SLOTS - 1);
-        let s_word = (self.word_hash
-            ^ self.prev_word_hash.rotate_left(7)
-            ^ ((c0 as u32) << 1)) as usize
-            & (PAQ_CTX_WORD_SLOTS - 1);
-        let s_xml = (self.xml_tag_hash
-            ^ (self.xml_depth << 12)
-            ^ ((c0 as u32) << 2)) as usize
-            & (PAQ_CTX_XML_SLOTS - 1);
-        let s_skip = (((b4 as u32).wrapping_mul(0x85EB_CA6B) ^ (b1 as u32).wrapping_mul(0xC2B2_AE35))
-            ^ (c0 as u32)) as usize
-            & (PAQ_CTX_SKIP_SLOTS - 1);
-
-        [
-            s_o0, s_o1, s_o2, s_o3, s_o4, s_o6, s_o8, s_word, s_xml, s_skip,
-        ]
-    }
-
-    fn predict_bit_prob_one(&mut self) -> (u32, [u32; PAQ_NUM_MODELS + 1], [usize; PAQ_NUM_MODELS]) {
-        let slots = self.ctx_slots();
-        let states = [
-            self.hist_o0[slots[0]],
-            self.hist_o1[slots[1]],
-            self.hist_o2[slots[2]],
-            self.hist_o3[slots[3]],
-            self.hist_o4[slots[4]],
-            self.hist_o6[slots[5]],
-            self.hist_o8[slots[6]],
-            self.hist_word[slots[7]],
-            self.hist_xml[slots[8]],
-            self.hist_skip[slots[9]],
-        ];
-
-        let mut probs = [2048u32; PAQ_NUM_MODELS + 1];
-        let mut sum_s: i64 = 0;
-        for i in 0..PAQ_NUM_MODELS {
-            let p = self.state_map.p_one(states[i]);
-            probs[i] = p;
-            let st = self.stretch(p) as i64;
-            sum_s += (st * (self.weights[i] as i64)) >> 10;
-        }
-
-        let p_match = self.match_model.predict_prob_one_4096(self.bit_idx);
-        probs[PAQ_NUM_MODELS] = p_match;
-        let st_match = self.stretch(p_match) as i64;
-        sum_s += (st_match * (self.weights[PAQ_NUM_MODELS] as i64)) >> 10;
-
-        let mixed = self.squash(sum_s);
-        let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
-        let p1 = self.apm1.map_and_update(apm_ctx, mixed, None, 3);
-        let p2 = self.apm2.map_and_update(apm_ctx, (mixed + p1) >> 1, None, 3);
-        let final_p_one = ((mixed + p1 + p2 * 2) / 4).clamp(1, 4095);
-
-        (final_p_one, probs, slots)
-    }
-
-    fn update_after_bit(
-        &mut self,
-        bit: u8,
-        probs: [u32; PAQ_NUM_MODELS + 1],
-        slots: [usize; PAQ_NUM_MODELS],
-        final_p_one: u32,
-    ) {
-        let actual_bit = bit & 1;
-        let target = if actual_bit != 0 { 4095i64 } else { 1i64 };
-        let err = target - (final_p_one as i64);
-
-        for i in 0..=PAQ_NUM_MODELS {
-            let st = self.stretch(probs[i]) as i64;
-            let grad = (err * st) >> 17;
-            self.weights[i] = (self.weights[i] as i64 + grad).clamp(64, 8192) as i32;
-        }
-
-        let apm_ctx = ((self.prev_bytes[0] as usize) ^ (self.bit_idx as usize * 9)) & 63;
-        let _ = self.apm1.map_and_update(apm_ctx, final_p_one, Some(actual_bit), 3);
-        let _ = self.apm2.map_and_update(apm_ctx, final_p_one, Some(actual_bit), 3);
-
-        let s0 = self.hist_o0[slots[0]];
-        self.state_map.update(s0, actual_bit, 3);
-        self.hist_o0[slots[0]] = next_bit_history(s0, actual_bit);
-
-        let s1 = self.hist_o1[slots[1]];
-        self.state_map.update(s1, actual_bit, 3);
-        self.hist_o1[slots[1]] = next_bit_history(s1, actual_bit);
-
-        let s2 = self.hist_o2[slots[2]];
-        self.state_map.update(s2, actual_bit, 3);
-        self.hist_o2[slots[2]] = next_bit_history(s2, actual_bit);
-
-        let s3 = self.hist_o3[slots[3]];
-        self.state_map.update(s3, actual_bit, 3);
-        self.hist_o3[slots[3]] = next_bit_history(s3, actual_bit);
-
-        let s4 = self.hist_o4[slots[4]];
-        self.state_map.update(s4, actual_bit, 3);
-        self.hist_o4[slots[4]] = next_bit_history(s4, actual_bit);
-
-        let s6 = self.hist_o6[slots[5]];
-        self.state_map.update(s6, actual_bit, 3);
-        self.hist_o6[slots[5]] = next_bit_history(s6, actual_bit);
-
-        let s8 = self.hist_o8[slots[6]];
-        self.state_map.update(s8, actual_bit, 3);
-        self.hist_o8[slots[6]] = next_bit_history(s8, actual_bit);
-
-        let sw = self.hist_word[slots[7]];
-        self.state_map.update(sw, actual_bit, 3);
-        self.hist_word[slots[7]] = next_bit_history(sw, actual_bit);
-
-        let sx = self.hist_xml[slots[8]];
-        self.state_map.update(sx, actual_bit, 3);
-        self.hist_xml[slots[8]] = next_bit_history(sx, actual_bit);
-
-        let sk = self.hist_skip[slots[9]];
-        self.state_map.update(sk, actual_bit, 3);
-        self.hist_skip[slots[9]] = next_bit_history(sk, actual_bit);
-
-        self.cur_byte = (self.cur_byte << 1) | actual_bit;
-        self.bit_idx += 1;
-
-        if self.bit_idx == 8 {
-            let b = self.cur_byte;
-            self.cur_byte = 0;
-            self.bit_idx = 0;
-
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                self.word_hash = self.word_hash.wrapping_mul(16_777_619) ^ (b as u32);
-            } else if self.word_hash != 0 {
-                self.prev_word_hash = self.word_hash;
-                self.word_hash = 0;
+    fn recycle_bounded_tables(&mut self) {
+        for m in &mut self.models {
+            if m.len() > GM_BYTE_MAX_HASH_ENTRIES {
+                m.clear();
             }
+        }
+        if self.match_table.len() > GM_BYTE_MAX_HASH_ENTRIES {
+            self.match_table.clear();
+        }
+    }
 
-            if b == b'<' {
-                self.in_xml_tag = true;
-                self.xml_buf = 0;
-            } else if b == b'>' {
-                if self.in_xml_tag {
-                    if self.xml_buf != 0 {
-                        self.xml_tag_hash = self.xml_buf;
+    fn build_probs_from_history(&self, hist: &[u8]) -> ([u64; 256], u64) {
+        let mut freqs = [1u64; 256];
+        let mut total = 256u64;
+        let pos = hist.len();
+        let hist_start = pos.saturating_sub(8);
+        let ctx = &hist[hist_start..pos];
+
+        // Multi-Order Exponential Context Mixing (Orders 0..7)
+        for order in 0..8 {
+            if ctx.len() >= order {
+                let h = gm_deterministic_hash(ctx, order);
+                if let Some(counts) = self.models[order].get(&h) {
+                    let w = 1u64 << (order * 2);
+                    for i in 0..256 {
+                        let add = (counts[i] as u64) * w;
+                        freqs[i] += add;
+                        total += add;
                     }
-                    self.xml_depth = self.xml_depth.saturating_add(1).min(63);
-                    self.in_xml_tag = false;
                 }
-            } else if self.in_xml_tag && b != b'/' {
-                self.xml_buf = self.xml_buf.wrapping_mul(31) ^ (b as u32);
             }
+        }
 
-            for i in (1..8).rev() {
-                self.prev_bytes[i] = self.prev_bytes[i - 1];
+        // Continuous 64 MiB Sliding Match (mlen 4..=256, up to 8 candidates, cubic boost)
+        if pos >= 4 {
+            let key = u32::from_le_bytes([hist[pos - 4], hist[pos - 3], hist[pos - 2], hist[pos - 1]]);
+            if let Some(candidates) = self.match_table.get(&key) {
+                let mut best_len = 0usize;
+                let mut best_next: Option<u8> = None;
+                for &cand_pos in candidates.iter().rev().take(GM_MATCH_CANDIDATES) {
+                    if cand_pos < pos && pos - cand_pos <= GM_MATCH_WINDOW_BYTES {
+                        let mut mlen = 0usize;
+                        while mlen < GM_MATCH_MAX_LEN
+                            && cand_pos >= mlen + 1
+                            && pos >= mlen + 1
+                            && hist[cand_pos - 1 - mlen] == hist[pos - 1 - mlen]
+                        {
+                            mlen += 1;
+                        }
+                        if mlen >= GM_MATCH_MIN_LEN && mlen > best_len && cand_pos < hist.len() {
+                            best_len = mlen;
+                            best_next = Some(hist[cand_pos]);
+                        }
+                    }
+                }
+                if let Some(sym) = best_next {
+                    let boost = (best_len as u64).pow(3) * 1024;
+                    freqs[sym as usize] += boost;
+                    total += boost;
+                }
             }
-            self.prev_bytes[0] = b;
-            self.match_model.push_byte_and_search(b);
+        }
 
-            self.bytes_processed += 1;
-            if self.bytes_processed - self.last_progress_mark >= PAQ_PROGRESS_INTERVAL as u64 {
-                self.last_progress_mark = self.bytes_processed;
-                eprintln!("[PAQ-GM] Processed {} bytes", self.bytes_processed);
-                let _ = io::stderr().flush();
+        (freqs, total)
+    }
+
+    fn update_with_sym(&mut self, sym: u8) {
+        self.history.push(sym);
+        if self.history.len() > GM_MATCH_WINDOW_BYTES {
+            let excess = self.history.len() - GM_MATCH_WINDOW_BYTES;
+            self.history.drain(..excess);
+        }
+
+        let pos = self.history.len() - 1;
+        let sym_idx = sym as usize;
+        let hist_start = pos.saturating_sub(8);
+        let ctx = &self.history[hist_start..pos];
+
+        for order in 0..8 {
+            if ctx.len() >= order {
+                let h = gm_deterministic_hash(ctx, order);
+                let counts = self.models[order].entry(h).or_insert([0u32; 256]);
+                counts[sym_idx] = counts[sym_idx].saturating_add(16);
+                if counts[sym_idx] > 4096 {
+                    for c in counts.iter_mut() {
+                        *c >>= 1;
+                    }
+                }
             }
+        }
+
+        if pos >= 4 {
+            let key = u32::from_le_bytes([
+                self.history[pos - 4],
+                self.history[pos - 3],
+                self.history[pos - 2],
+                self.history[pos - 1],
+            ]);
+            let list = self.match_table.entry(key).or_insert_with(|| Vec::with_capacity(GM_MATCH_CANDIDATES));
+            list.push(pos);
+            if list.len() > GM_MATCH_CANDIDATES {
+                list.remove(0);
+            }
+        }
+
+        self.bytes_processed += 1;
+        if self.bytes_processed - self.last_progress_mark >= GM_BYTE_PROGRESS_INTERVAL as u64 {
+            self.last_progress_mark = self.bytes_processed;
+            eprintln!("[GM-BYTE] Processed {} bytes", self.bytes_processed);
+            let _ = io::stderr().flush();
         }
     }
 
-    fn encode_bytes(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut enc = BitArithmeticEncoder::new();
-        for &b in data {
-            for shift in (0..8).rev() {
-                let bit = (b >> shift) & 1;
-                let (p_one, probs, slots) = self.predict_bit_prob_one();
-                enc.encode_bit(bit, p_one);
-                self.update_after_bit(bit, probs, slots, p_one);
+    pub fn compress_block(&mut self, data: &[u8]) -> Vec<u8> {
+        const HALF: u64 = 1u64 << 63;
+        const QUARTER: u64 = 1u64 << 62;
+        const THREE_QUARTERS: u64 = 3u64 << 62;
+
+        let mut low: u64 = 0;
+        let mut high: u64 = u64::MAX;
+        let mut pending: usize = 0;
+        let mut out = Vec::with_capacity(data.len() / 2 + 1024);
+        let mut buf = 0u8;
+        let mut bits = 0u8;
+
+        let mut emit = |b: u8| {
+            buf = (buf << 1) | (b & 1);
+            bits += 1;
+            if bits == 8 {
+                out.push(buf);
+                buf = 0;
+                bits = 0;
+            }
+        };
+
+        let mut local_ctx = Vec::with_capacity(data.len() + 8);
+        let tail_start = self.history.len().saturating_sub(8);
+        local_ctx.extend_from_slice(&self.history[tail_start..]);
+
+        for &sym_byte in data {
+            let (freqs, total) = self.build_probs_from_history(&local_ctx);
+            let sym = sym_byte as usize;
+            let mut cum_low = 0u128;
+            for i in 0..sym {
+                cum_low += freqs[i] as u128;
+            }
+            let cum_high = cum_low + (freqs[sym] as u128);
+            let tot = total as u128;
+            let range = (high as u128) - (low as u128) + 1;
+            high = low + ((range * cum_high) / tot) as u64 - 1;
+            low = low + ((range * cum_low) / tot) as u64;
+
+            loop {
+                if high < HALF {
+                    emit(0);
+                    for _ in 0..pending {
+                        emit(1);
+                    }
+                    pending = 0;
+                    low <<= 1;
+                    high = (high << 1) | 1;
+                } else if low >= HALF {
+                    emit(1);
+                    for _ in 0..pending {
+                        emit(0);
+                    }
+                    pending = 0;
+                    low = (low - HALF) << 1;
+                    high = ((high - HALF) << 1) | 1;
+                } else if low >= QUARTER && high < THREE_QUARTERS {
+                    pending += 1;
+                    low = (low - QUARTER) << 1;
+                    high = ((high - QUARTER) << 1) | 1;
+                } else {
+                    break;
+                }
+            }
+
+            local_ctx.push(sym_byte);
+            self.update_with_sym(sym_byte);
+        }
+
+        pending += 1;
+        if low < QUARTER {
+            emit(0);
+            for _ in 0..pending {
+                emit(1);
+            }
+        } else {
+            emit(1);
+            for _ in 0..pending {
+                emit(0);
             }
         }
-        enc.finish()
+        if bits > 0 {
+            out.push(buf << (8 - bits));
+        }
+
+        self.recycle_bounded_tables();
+        out
     }
 
-    fn decode_bytes(&mut self, payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
-        let mut dec = BitArithmeticDecoder::new(payload)?;
+    pub fn decompress_block(&mut self, comp: &[u8], expected_len: usize) -> Vec<u8> {
+        const HALF: u64 = 1u64 << 63;
+        const QUARTER: u64 = 1u64 << 62;
+        const THREE_QUARTERS: u64 = 3u64 << 62;
+
+        let mut low: u64 = 0;
+        let mut high: u64 = u64::MAX;
+        let mut idx: usize = 0;
+
+        let read_bit = |i: &mut usize| -> u64 {
+            let b_pos = *i / 8;
+            let bit_pos = 7 - (*i % 8);
+            *i += 1;
+            if b_pos < comp.len() {
+                ((comp[b_pos] >> bit_pos) & 1) as u64
+            } else {
+                0
+            }
+        };
+
+        let mut value: u64 = 0;
+        for _ in 0..64 {
+            value = (value << 1) | read_bit(&mut idx);
+        }
+
+        let mut local_ctx = Vec::with_capacity(expected_len + 8);
+        let tail_start = self.history.len().saturating_sub(8);
+        local_ctx.extend_from_slice(&self.history[tail_start..]);
+
         let mut out = Vec::with_capacity(expected_len);
         for _ in 0..expected_len {
-            let mut b = 0u8;
-            for shift in (0..8).rev() {
-                let (p_one, probs, slots) = self.predict_bit_prob_one();
-                let bit = dec.decode_bit(p_one);
-                self.update_after_bit(bit, probs, slots, p_one);
-                b |= bit << shift;
+            let (freqs, total) = self.build_probs_from_history(&local_ctx);
+            let tot = total as u128;
+            let range = (high as u128) - (low as u128) + 1;
+            let target = (((value as u128) - (low as u128) + 1) * tot - 1) / range;
+
+            let mut cum_low = 0u128;
+            let mut found = 0u8;
+            for i in 0..256 {
+                let cum_high = cum_low + (freqs[i] as u128);
+                if target < cum_high {
+                    found = i as u8;
+                    high = low + ((range * cum_high) / tot) as u64 - 1;
+                    low = low + ((range * cum_low) / tot) as u64;
+                    break;
+                }
+                cum_low = cum_high;
             }
-            out.push(b);
+
+            loop {
+                if high < HALF {
+                    low <<= 1;
+                    high = (high << 1) | 1;
+                    value = (value << 1) | read_bit(&mut idx);
+                } else if low >= HALF {
+                    low = (low - HALF) << 1;
+                    high = ((high - HALF) << 1) | 1;
+                    value = ((value - HALF) << 1) | read_bit(&mut idx);
+                } else if low >= QUARTER && high < THREE_QUARTERS {
+                    low = (low - QUARTER) << 1;
+                    high = ((high - QUARTER) << 1) | 1;
+                    value = ((value - QUARTER) << 1) | read_bit(&mut idx);
+                } else {
+                    break;
+                }
+            }
+
+            out.push(found);
+            local_ctx.push(found);
+            self.update_with_sym(found);
         }
-        Ok(out)
+
+        self.recycle_bounded_tables();
+        out
     }
 }
 
@@ -3364,10 +2991,10 @@ fn compress_grandmaster_chunk(
     chunk_idx: usize,
     raw: &[u8],
     header: Option<&ApotheosisHeader>,
-    paq: &mut BitLevelPaqCompressor,
+    gm_engine: &mut GrandmasterByteEngine,
 ) -> CompressedChunk {
     eprintln!(
-        "[GM Chunk {}] Starting bit-level PAQ chunk of {} bytes...",
+        "[GM Chunk {}] Starting GrandmasterByteEngine chunk of {} bytes...",
         chunk_idx,
         raw.len()
     );
@@ -3382,11 +3009,11 @@ fn compress_grandmaster_chunk(
     let gated_len = gated.len() as u32;
     let gated_crc = crc32(&gated);
 
-    let coded = paq.encode_bytes(&gated);
+    let coded = gm_engine.compress_block(&gated);
     drop(gated);
 
     let mut payload = Vec::with_capacity(13 + coded.len());
-    payload.push(5u8);
+    payload.push(6u8);
     payload.extend_from_slice(&gated_len.to_le_bytes());
     payload.extend_from_slice(&gated_crc.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
@@ -3428,7 +3055,7 @@ fn decompress_grandmaster_chunk(
     header: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     mixer: &mut ContextMixer6Head,
-    paq: &mut BitLevelPaqCompressor,
+    gm_engine: &mut GrandmasterByteEngine,
 ) -> io::Result<Vec<u8>> {
     if payload.len() < 9 {
         return Err(io::Error::new(
@@ -3438,11 +3065,11 @@ fn decompress_grandmaster_chunk(
     }
     let version = payload[0];
 
-    if version == 5 {
+    if version == 6 {
         if payload.len() < 13 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Short GRANDMASTER v5 hdr",
+                "Short GRANDMASTER v6 hdr",
             ));
         }
         let gated_len =
@@ -3454,20 +3081,24 @@ fn decompress_grandmaster_chunk(
         if 13 + coded_len > payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Truncated GRANDMASTER v5 payload",
+                "Truncated GRANDMASTER v6 payload",
             ));
         }
-        let gated = paq.decode_bytes(&payload[13..13 + coded_len], gated_len)?;
+        let gated = gm_engine.decompress_block(&payload[13..13 + coded_len], gated_len);
         if gated.len() != gated_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "GRANDMASTER v5 gated_len mismatch",
+                "GRANDMASTER v6 gated_len mismatch",
             ));
         }
-        if crc32(&gated) != expected_gated_crc {
+        let actual_gated_crc = crc32(&gated);
+        if actual_gated_crc != expected_gated_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "GRANDMASTER v5 gated CRC32 mismatch",
+                format!(
+                    "GRANDMASTER v6 gated CRC32 mismatch (expected {:08x}, got {:08x})",
+                    expected_gated_crc, actual_gated_crc
+                ),
             ));
         }
         let folded = revert_trigram_gate(&gated, header)?;
@@ -3477,7 +3108,7 @@ fn decompress_grandmaster_chunk(
         if restored.len() != orig_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "GRANDMASTER v5 length mismatch",
+                "GRANDMASTER v6 length mismatch",
             ));
         }
         return Ok(restored);
@@ -4633,15 +4264,15 @@ fn compress_chunk(
     global_wiki: Option<&GlobalWikiIndex>,
     apotheosis_hdr: Option<&ApotheosisHeader>,
     sais_sem: &SaisSemaphore,
-    paq: Option<&mut BitLevelPaqCompressor>,
+    gm_engine: Option<&mut GrandmasterByteEngine>,
     chunk_idx: usize,
 ) -> CompressedChunk {
     if grandmaster {
-        if let Some(p) = paq {
-            return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, p);
+        if let Some(eng) = gm_engine {
+            return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, eng);
         }
-        let mut local_paq = BitLevelPaqCompressor::new();
-        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, &mut local_paq);
+        let mut local_eng = GrandmasterByteEngine::new();
+        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, &mut local_eng);
     }
 
     let orig_len = raw.len() as u32;
@@ -4788,7 +4419,7 @@ fn decompress_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     gm_mixer: &mut ContextMixer6Head,
-    paq: &mut BitLevelPaqCompressor,
+    gm_engine: &mut GrandmasterByteEngine,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => payload.to_vec(),
@@ -4798,7 +4429,7 @@ fn decompress_chunk(
             apotheosis_hdr,
             gm_dict,
             gm_mixer,
-            paq,
+            gm_engine,
         )
         .map_err(|e| corrupt_err("GRANDMASTER", e))?,
         FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr)
@@ -5143,14 +4774,14 @@ fn compress_path(
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
         let input_owned = input.to_path_buf();
         let hdr_ref = apotheosis_hdr.as_ref();
-        let mut paq = BitLevelPaqCompressor::new();
+        let mut gm_engine = GrandmasterByteEngine::new();
         let (streamed, chunks_written) = thread::scope(|s| {
             let prod = s.spawn(|| {
                 stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), chunk_cap, job_tx)
             });
             let mut count = 0usize;
             while let Ok((seq, raw)) = job_rx.recv() {
-                let c = compress_grandmaster_chunk(seq, &raw, hdr_ref, &mut paq);
+                let c = compress_grandmaster_chunk(seq, &raw, hdr_ref, &mut gm_engine);
                 drop(raw);
                 out_file.write_all(&[c.flags])?;
                 out_file.write_all(&c.orig_len.to_le_bytes())?;
@@ -5284,7 +4915,7 @@ struct ChunkStreamDecoder<'a, R: Read> {
     apotheosis_hdr: Option<ApotheosisHeader>,
     gm_dict: Option<GrandmasterDict>,
     gm_mixer: ContextMixer6Head,
-    paq: BitLevelPaqCompressor,
+    gm_engine: GrandmasterByteEngine,
     cur_buf: Vec<u8>,
     cur_pos: usize,
     done: bool,
@@ -5313,7 +4944,7 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             self.apotheosis_hdr.as_ref(),
             self.gm_dict.as_ref(),
             &mut self.gm_mixer,
-            &mut self.paq,
+            &mut self.gm_engine,
         )?;
         self.cur_pos = 0;
         Ok(true)
@@ -5369,7 +5000,7 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
         apotheosis_hdr,
         gm_dict,
         gm_mixer: ContextMixer6Head::new(),
-        paq: BitLevelPaqCompressor::new(),
+        gm_engine: GrandmasterByteEngine::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -5434,7 +5065,7 @@ fn list_archive(input: &Path) -> io::Result<()> {
         apotheosis_hdr,
         gm_dict,
         gm_mixer: ContextMixer6Head::new(),
-        paq: BitLevelPaqCompressor::new(),
+        gm_engine: GrandmasterByteEngine::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -5569,3 +5200,4 @@ fn main() {
         std::process::exit(1);
     }
 }
+
