@@ -34,6 +34,7 @@ const FLAG_DICT_CM_V10: u8 = 10;
 #[allow(dead_code)]
 const FLAG_ZLIB_UNWRAP_V11: u8 = 11;
 const FLAG_APOTHEOSIS: u8 = 12;
+const FLAG_GRANDMASTER: u8 = 13;
 
 const EOS_MARKER: u8 = 0xFF;
 
@@ -46,10 +47,12 @@ const ENTRY_END_OF_ARCHIVE: u8 = 2;
 const ULTRA_MODE_BIT: u8 = 0x80;
 const GLOBAL_WIKI_BIT: u8 = 0x40;
 const APOTHEOSIS_BIT: u8 = 0x20;
+const GRANDMASTER_MODE_BIT: u8 = 0x10;
 
 // Chunking & RAM Caps (strict mobile heap budget)
 const CHUNK_SIZE_STD: usize = 8 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
+const CHUNK_SIZE_GRANDMASTER: usize = 128 * 1024 * 1024;
 const BWT_BLOCK_SIZE_STD: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
@@ -58,6 +61,10 @@ const MAX_CONCURRENT_SAIS_WORKERS_ULTRA: usize = 2;
 const IO_BUF_SIZE: usize = 256 * 1024;
 const VERIFY_BUF_SIZE: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1B;
+const GM_ESC_TIER1: u8 = 0x1C;
+const GM_ESC_TIER2: u8 = 0x1D;
+const GM_DICT_MAX_ENTRIES: usize = 32_768;
+const GM_FREQ_CAP: usize = 1_500_000;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
 const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
@@ -159,7 +166,7 @@ const OMEGA_ALPHA: usize = 258;
 const OMEGA_SUBBLOCK: usize = 16_384;
 const OMEGA_TABLES: usize = 6;
 
-// RangeCoder64 + Fenwick258 Constants (FLAG_APOTHEOSIS)
+// RangeCoder64 + Fenwick258 Constants (FLAG_APOTHEOSIS & FLAG_GRANDMASTER)
 const RC_ALPHA: usize = 258;
 const RC_SCALE_BITS: u32 = 14;
 const RC_SCALE: u32 = 1u32 << RC_SCALE_BITS;
@@ -425,6 +432,269 @@ impl<'a> Drop for SaisPermit<'a> {
         *guard = guard.saturating_sub(1);
         self.sem.cvar.notify_one();
     }
+}
+
+// ============================================================================
+// GRANDMASTER GLOBAL DICTIONARY (CRC32 LE + BOUNDED <= 1.5M FREQ MAP)
+// ============================================================================
+
+#[derive(Clone)]
+struct GrandmasterDict {
+    entries: Arc<Vec<Vec<u8>>>,
+    entry_to_id: Arc<HashMap<Vec<u8>, u16>>,
+}
+
+impl GrandmasterDict {
+    fn build(entries: Vec<Vec<u8>>) -> Self {
+        let capped = entries.len().min(GM_DICT_MAX_ENTRIES);
+        let entries: Vec<Vec<u8>> = entries
+            .into_iter()
+            .take(capped)
+            .filter(|w| !w.is_empty() && w.len() <= 255)
+            .collect();
+        let mut map = HashMap::with_capacity(entries.len().min(GM_DICT_MAX_ENTRIES) * 2);
+        for (i, w) in entries.iter().enumerate() {
+            map.entry(w.clone()).or_insert(i as u16);
+        }
+        Self {
+            entries: Arc::new(entries),
+            entry_to_id: Arc::new(map),
+        }
+    }
+
+    fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(b"GMDT");
+        push_varint(&mut out, self.entries.len() as u64);
+        for w in self.entries.iter() {
+            out.push(w.len() as u8);
+            out.extend_from_slice(w);
+        }
+        let c = crc32(&out);
+        out.extend_from_slice(&c.to_le_bytes());
+        out
+    }
+
+    fn deserialize(data: &[u8]) -> io::Result<Self> {
+        if data.len() < 9 || &data[0..4] != b"GMDT" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bad GrandmasterDict header",
+            ));
+        }
+        let body = &data[..data.len() - 4];
+        let expected_crc = u32::from_le_bytes([
+            data[data.len() - 4],
+            data[data.len() - 3],
+            data[data.len() - 2],
+            data[data.len() - 1],
+        ]);
+        if crc32(body) != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GrandmasterDict CRC32 mismatch",
+            ));
+        }
+        let mut off = 4usize;
+        let count = read_varint(body, &mut off)? as usize;
+        if count > GM_DICT_MAX_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GrandmasterDict entry count overflow",
+            ));
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if off >= body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated GrandmasterDict entry len",
+                ));
+            }
+            let wlen = body[off] as usize;
+            off += 1;
+            if off + wlen > body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated GrandmasterDict entry bytes",
+                ));
+            }
+            entries.push(body[off..off + wlen].to_vec());
+            off += wlen;
+        }
+        Ok(Self::build(entries))
+    }
+}
+
+fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<GrandmasterDict>> {
+    if file_size < 4096 {
+        return Ok(None);
+    }
+    let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
+    let mut freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
+    let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
+    let mut carry: Vec<u8> = Vec::with_capacity(4096);
+
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&chunk[..n]);
+
+        let mut i = 0usize;
+        while i < carry.len() {
+            if carry[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < carry.len() && (carry[i].is_ascii_alphanumeric() || carry[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &carry[start..i];
+                if tok.len() >= 3 && tok.len() <= 64 {
+                    if let Some(c) = freq.get_mut(tok) {
+                        *c = c.saturating_add(1);
+                    } else {
+                        if freq.len() >= GM_FREQ_CAP {
+                            freq.retain(|_, &mut c| c > 1);
+                            if freq.len() >= GM_FREQ_CAP {
+                                continue;
+                            }
+                        }
+                        freq.insert(tok.to_vec(), 1);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if carry.len() > 256 {
+            let keep = carry.len() - 256;
+            carry.drain(..keep);
+        }
+    }
+
+    freq.retain(|_, &mut c| c > 1);
+    if freq.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ranked: Vec<(Vec<u8>, u32)> = freq.into_iter().collect();
+    drop(carry);
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(GM_DICT_MAX_ENTRIES);
+    let entries: Vec<Vec<u8>> = ranked.into_iter().map(|(w, _)| w).collect();
+    Ok(Some(GrandmasterDict::build(entries)))
+}
+
+fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(folded.len());
+    let mut i = 0usize;
+    while i < folded.len() {
+        let b = folded[i];
+        if b == GM_ESC_TIER1 {
+            out.push(GM_ESC_TIER1);
+            out.push(0xFF);
+            i += 1;
+            continue;
+        }
+        if b == GM_ESC_TIER2 {
+            out.push(GM_ESC_TIER2);
+            out.push(0xFF);
+            out.push(0xFF);
+            i += 1;
+            continue;
+        }
+        if let Some(d) = dict {
+            if b.is_ascii_alphanumeric() {
+                let start = i;
+                while i < folded.len()
+                    && (folded[i].is_ascii_alphanumeric() || folded[i] == b'_')
+                {
+                    i += 1;
+                }
+                let tok = &folded[start..i];
+                if let Some(&id) = d.entry_to_id.get(tok) {
+                    if (id as usize) < 256 {
+                        out.push(GM_ESC_TIER1);
+                        out.push(id as u8);
+                    } else if (id as usize) < GM_DICT_MAX_ENTRIES {
+                        out.push(GM_ESC_TIER2);
+                        out.extend_from_slice(&id.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(tok);
+                    }
+                } else {
+                    out.extend_from_slice(tok);
+                }
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    out
+}
+
+fn grandmaster_untokenize(tokenized: &[u8], dict: Option<&GrandmasterDict>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(tokenized.len() + 1024);
+    let mut i = 0usize;
+    while i < tokenized.len() {
+        let b = tokenized[i];
+        if b == GM_ESC_TIER1 {
+            if i + 1 >= tokenized.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated 0x1C escape",
+                ));
+            }
+            let code = tokenized[i + 1];
+            i += 2;
+            if code == 0xFF {
+                out.push(GM_ESC_TIER1);
+            } else {
+                let d = dict.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Missing GrandmasterDict for 0x1C token",
+                    )
+                })?;
+                let word = d.entries.get(code as usize).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Bad 0x1C token ID")
+                })?;
+                out.extend_from_slice(word);
+            }
+        } else if b == GM_ESC_TIER2 {
+            if i + 2 >= tokenized.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated 0x1D escape",
+                ));
+            }
+            let lo = tokenized[i + 1];
+            let hi = tokenized[i + 2];
+            i += 3;
+            if lo == 0xFF && hi == 0xFF {
+                out.push(GM_ESC_TIER2);
+            } else {
+                let id = u16::from_le_bytes([lo, hi]) as usize;
+                let d = dict.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Missing GrandmasterDict for 0x1D token",
+                    )
+                })?;
+                let word = d.entries.get(id).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Bad 0x1D token ID")
+                })?;
+                out.extend_from_slice(word);
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -1547,7 +1817,7 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 // ============================================================================
-// STAGE 5: 4-HEAD QUANTIZED INT8 CONTEXT MIXER + FENWICK258 + RANGE CODER 64
+// STAGE 5: 4-HEAD & 6-HEAD CONTEXT MIXER + APM + FENWICK258 + RANGE CODER 64
 // ============================================================================
 
 struct Fenwick258 {
@@ -1783,6 +2053,169 @@ impl ContextMixer4Head {
     }
 }
 
+struct ContextMixer6Head {
+    order0: Fenwick258,
+    order1: Vec<Fenwick258>,
+    order2: Vec<Fenwick258>,
+    order3: Vec<Fenwick258>,
+    order4: Vec<Fenwick258>,
+    skip512: Vec<Fenwick258>,
+    apm_bias: [i16; 64],
+    mixed_fw: Fenwick258,
+    scaled_buf: [u32; RC_ALPHA],
+    weights: [i32; 6],
+    history: [u8; 520],
+    hist_pos: usize,
+}
+
+impl ContextMixer6Head {
+    fn new() -> Self {
+        Self {
+            order0: Fenwick258::new(),
+            order1: (0..MIXER_O1_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order2: (0..MIXER_O2_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order3: (0..MIXER_O2_SLOTS).map(|_| Fenwick258::new()).collect(),
+            order4: (0..MIXER_O6_SLOTS).map(|_| Fenwick258::new()).collect(),
+            skip512: (0..MIXER_SKIP512_SLOTS).map(|_| Fenwick258::new()).collect(),
+            apm_bias: [0i16; 64],
+            mixed_fw: Fenwick258::new(),
+            scaled_buf: [1u32; RC_ALPHA],
+            weights: [32, 32, 32, 32, 32, 32],
+            history: [0u8; 520],
+            hist_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn prev_byte(&self, back: usize) -> u8 {
+        self.history[(self.hist_pos + 520 - back) % 520]
+    }
+
+    #[inline]
+    fn ctx_indices(&self) -> (usize, usize, usize, usize, usize) {
+        let b1 = self.prev_byte(1) as usize;
+        let b2 = self.prev_byte(2) as usize;
+        let b3 = self.prev_byte(3) as usize;
+        let b4 = self.prev_byte(4) as usize;
+        let o1 = b1 % MIXER_O1_SLOTS;
+        let o2 = ((b2 << 8) | b1) & (MIXER_O2_SLOTS - 1);
+        let o3 = (((b3 << 16) | (b2 << 8) | b1).wrapping_mul(265_443_576_1usize))
+            & (MIXER_O2_SLOTS - 1);
+        let h4 = ((b4 << 24) | (b3 << 16) | (b2 << 8) | b1).wrapping_mul(0x9E37_79B1usize);
+        let o4 = h4 & (MIXER_O6_SLOTS - 1);
+        let s512 = (self.prev_byte(512) as usize) % MIXER_SKIP512_SLOTS;
+        (o1, o2, o3, o4, s512)
+    }
+
+    fn prepare_mixed_fenwick(&mut self) {
+        let (o1, o2, o3, o4, s512) = self.ctx_indices();
+        let w = [
+            (self.weights[0] >> 5).max(1) as i64,
+            (self.weights[1] >> 5).max(1) as i64,
+            (self.weights[2] >> 5).max(1) as i64,
+            (self.weights[3] >> 5).max(1) as i64,
+            (self.weights[4] >> 5).max(1) as i64,
+            (self.weights[5] >> 5).max(1) as i64,
+        ];
+        let w_sum = (w[0] + w[1] + w[2] + w[3] + w[4] + w[5]).max(1);
+
+        let mut freqs = [1u32; RC_ALPHA];
+        let mut acc_freqs = 0u32;
+        for s in 0..RC_ALPHA {
+            let p0 = self.order0.prob_scaled(s) as i64;
+            let p1 = self.order1[o1].prob_scaled(s) as i64;
+            let p2 = self.order2[o2].prob_scaled(s) as i64;
+            let p3 = self.order3[o3].prob_scaled(s) as i64;
+            let p4 = self.order4[o4].prob_scaled(s) as i64;
+            let p5 = self.skip512[s512].prob_scaled(s) as i64;
+            let mut mixed =
+                (p0 * w[0] + p1 * w[1] + p2 * w[2] + p3 * w[3] + p4 * w[4] + p5 * w[5]) / w_sum;
+            let bucket = ((mixed * 63) / (RC_SCALE as i64)).clamp(0, 63) as usize;
+            mixed = (mixed + (self.apm_bias[bucket] as i64)).max(1);
+            let f = mixed as u32;
+            freqs[s] = f;
+            acc_freqs += f;
+        }
+
+        let mut sum = 0u32;
+        let avail = (RC_SCALE - (RC_ALPHA as u32)) as u64;
+        let denom = (acc_freqs as u64).max(1);
+        for s in 0..RC_ALPHA {
+            let f = (((freqs[s] as u64) * avail) / denom) as u32 + 1;
+            self.scaled_buf[s] = f;
+            sum += f;
+        }
+        let mut idx = 0usize;
+        while sum < RC_SCALE {
+            self.scaled_buf[idx % RC_ALPHA] += 1;
+            sum += 1;
+            idx += 1;
+        }
+        while sum > RC_SCALE {
+            let i = idx % RC_ALPHA;
+            if self.scaled_buf[i] > 1 {
+                self.scaled_buf[i] -= 1;
+                sum -= 1;
+            }
+            idx += 1;
+        }
+
+        self.mixed_fw.reset_from_scaled(&self.scaled_buf);
+    }
+
+    fn update(&mut self, sym: usize) {
+        let (o1, o2, o3, o4, s512) = self.ctx_indices();
+        let p = [
+            self.order0.prob_scaled(sym) as i32,
+            self.order1[o1].prob_scaled(sym) as i32,
+            self.order2[o2].prob_scaled(sym) as i32,
+            self.order3[o3].prob_scaled(sym) as i32,
+            self.order4[o4].prob_scaled(sym) as i32,
+            self.skip512[s512].prob_scaled(sym) as i32,
+        ];
+        let avg = (p[0] + p[1] + p[2] + p[3] + p[4] + p[5]) / 6;
+        for h in 0..6 {
+            let err = (p[h] - avg) >> 8;
+            self.weights[h] = (self.weights[h] + err).clamp(32, 4096);
+        }
+
+        let bucket = (((avg.max(0) as i64) * 63) / (RC_SCALE as i64)).clamp(0, 63) as usize;
+        let target_bias = (((p[4] - avg) >> 6) as i16).clamp(-256, 256);
+        self.apm_bias[bucket] = ((self.apm_bias[bucket] as i32 * 7 + target_bias as i32) >> 3) as i16;
+
+        self.order0.add(sym, 4);
+        self.order1[o1].add(sym, 8);
+        self.order2[o2].add(sym, 8);
+        self.order3[o3].add(sym, 8);
+        self.order4[o4].add(sym, 8);
+        self.skip512[s512].add(sym, 4);
+
+        if self.order0.total > 131_072 {
+            self.order0 = Fenwick258::new();
+            self.order0.add(sym, 4);
+        }
+        if self.order1[o1].total > 65_536 {
+            self.order1[o1] = Fenwick258::new();
+            self.order1[o1].add(sym, 8);
+        }
+        if self.order2[o2].total > 32_768 {
+            self.order2[o2] = Fenwick258::new();
+            self.order2[o2].add(sym, 8);
+        }
+        if self.order3[o3].total > 32_768 {
+            self.order3[o3] = Fenwick258::new();
+            self.order3[o3].add(sym, 8);
+        }
+        if self.order4[o4].total > 16_384 {
+            self.order4[o4] = Fenwick258::new();
+            self.order4[o4].add(sym, 8);
+        }
+
+        self.history[self.hist_pos] = (sym & 0xFF) as u8;
+        self.hist_pos = (self.hist_pos + 1) % 520;
+    }
+}
+
 struct RangeEncoder64 {
     low: u64,
     range: u64,
@@ -1924,6 +2357,219 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
         ));
     }
     Ok(out)
+}
+
+fn grandmaster_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
+    let mut mixer = ContextMixer6Head::new();
+    let mut enc = RangeEncoder64::new();
+    for &b in bwt_col {
+        mixer.prepare_mixed_fenwick();
+        let sym = b as usize;
+        enc.encode(mixer.mixed_fw.prefix_sum(sym), mixer.mixed_fw.freqs[sym]);
+        mixer.update(sym);
+    }
+    mixer.prepare_mixed_fenwick();
+    enc.encode(mixer.mixed_fw.prefix_sum(256), mixer.mixed_fw.freqs[256]);
+    drop(mixer);
+    enc.finish()
+}
+
+fn grandmaster_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    let mut mixer = ContextMixer6Head::new();
+    let mut dec = RangeDecoder64::new(payload)?;
+    let mut out = Vec::with_capacity(expected_len);
+    let mut hit_eof = false;
+    for _ in 0..expected_len {
+        mixer.prepare_mixed_fenwick();
+        let (sym, cum, freq) = dec.decode_sym_fenwick(&mixer.mixed_fw);
+        dec.update_range(cum, freq);
+        if sym == 256 {
+            hit_eof = true;
+            break;
+        }
+        out.push((sym & 0xFF) as u8);
+        mixer.update(sym);
+    }
+    drop(mixer);
+    if hit_eof || out.len() < expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated GRANDMASTER range stream",
+        ));
+    }
+    Ok(out)
+}
+
+fn compress_grandmaster_chunk(
+    raw: &[u8],
+    apotheosis_hdr: Option<&ApotheosisHeader>,
+    gm_dict: Option<&GrandmasterDict>,
+    sais_sem: &SaisSemaphore,
+) -> CompressedChunk {
+    let orig_len = raw.len() as u32;
+    let crc = crc32(raw);
+
+    let (reordered, perm) = reorder_pages_in_chunk(raw);
+    let folded = apotheosis_fold(&reordered, apotheosis_hdr);
+    drop(reordered);
+    let tokenized = grandmaster_tokenize(&folded, gm_dict);
+    drop(folded);
+
+    let tok_len = tokenized.len() as u32;
+    let (bwt_col, primary_idx) = {
+        let _permit = sais_sem.acquire();
+        bwt_encode(&tokenized)
+    };
+    drop(tokenized);
+
+    let rle = mtf_rle0_encode(&bwt_col);
+    drop(bwt_col);
+    let mut rle_bytes = Vec::with_capacity(rle.len() * 2);
+    for s in &rle {
+        rle_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    drop(rle);
+
+    let rle_byte_len = rle_bytes.len() as u32;
+    let coded = grandmaster_range_encode_bwt(&rle_bytes);
+    drop(rle_bytes);
+
+    let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
+    let mut payload = Vec::with_capacity(17 + perm_bytes + coded.len());
+    payload.push(if perm.is_some() { 1u8 } else { 0u8 });
+    payload.extend_from_slice(&tok_len.to_le_bytes());
+    payload.extend_from_slice(&primary_idx.to_le_bytes());
+    if let Some(p) = perm {
+        payload.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        for idx in p {
+            payload.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    payload.extend_from_slice(&rle_byte_len.to_le_bytes());
+    payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&coded);
+    drop(coded);
+
+    if payload.len() >= raw.len() {
+        return CompressedChunk {
+            flags: FLAG_STORE,
+            orig_len,
+            crc,
+            payload: raw.to_vec(),
+        };
+    }
+
+    CompressedChunk {
+        flags: FLAG_GRANDMASTER,
+        orig_len,
+        crc,
+        payload,
+    }
+}
+
+fn decompress_grandmaster_chunk(
+    payload: &[u8],
+    orig_len: usize,
+    apotheosis_hdr: Option<&ApotheosisHeader>,
+    gm_dict: Option<&GrandmasterDict>,
+) -> io::Result<Vec<u8>> {
+    if payload.len() < 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short GRANDMASTER hdr",
+        ));
+    }
+    let has_perm = payload[0] != 0;
+    let tok_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
+    let mut off = 9usize;
+
+    let perm = if has_perm {
+        if off + 4 > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm len"));
+        }
+        let plen = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
+        off += 4;
+        if off + plen * 2 > payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm table"));
+        }
+        let mut p = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            p.push(u16::from_le_bytes([payload[off], payload[off + 1]]));
+            off += 2;
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    if off + 8 > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short GRANDMASTER lengths",
+        ));
+    }
+    let rle_byte_len = u32::from_le_bytes([
+        payload[off],
+        payload[off + 1],
+        payload[off + 2],
+        payload[off + 3],
+    ]) as usize;
+    let coded_len = u32::from_le_bytes([
+        payload[off + 4],
+        payload[off + 5],
+        payload[off + 6],
+        payload[off + 7],
+    ]) as usize;
+    off += 8;
+
+    if off + coded_len > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated GRANDMASTER payload",
+        ));
+    }
+    if (rle_byte_len & 1) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Odd RLE byte length",
+        ));
+    }
+
+    let mut rle_bytes =
+        grandmaster_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
+    rle_bytes.truncate(rle_byte_len);
+
+    let rle: Vec<u16> = rle_bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    drop(rle_bytes);
+    let bwt_col = mtf_rle0_decode(&rle, tok_len)?;
+    drop(rle);
+    let tokenized = bwt_decode(&bwt_col, primary_idx)?;
+    drop(bwt_col);
+    let folded = grandmaster_untokenize(&tokenized, gm_dict)?;
+    drop(tokenized);
+    let reordered = apotheosis_unfold(&folded, apotheosis_hdr)?;
+    drop(folded);
+    let restored = if let Some(p) = perm {
+        restore_pages_order(&reordered, &p)?
+    } else {
+        reordered
+    };
+    if restored.len() != orig_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GRANDMASTER length mismatch",
+        ));
+    }
+    Ok(restored)
 }
 
 fn compress_apotheosis_chunk(
@@ -3104,7 +3750,7 @@ fn decode_hybrid_fast_payload(payload: &[u8], expected_len: usize) -> io::Result
 }
 
 // ============================================================================
-// CHUNK COMPRESSOR & DECOMPRESSOR (FLAG_APOTHEOSIS = 12 + LEGACY 0..=11)
+// CHUNK COMPRESSOR & DECOMPRESSOR (FLAG_GRANDMASTER = 13 + LEGACY 0..=12)
 // ============================================================================
 
 struct CompressedChunk {
@@ -3127,10 +3773,16 @@ fn compress_chunk(
     raw: &[u8],
     lz: &mut FastLzMatcher,
     ultra: bool,
+    grandmaster: bool,
     global_wiki: Option<&GlobalWikiIndex>,
     apotheosis_hdr: Option<&ApotheosisHeader>,
+    gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
 ) -> CompressedChunk {
+    if grandmaster {
+        return compress_grandmaster_chunk(raw, apotheosis_hdr, gm_dict, sais_sem);
+    }
+
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
@@ -3295,6 +3947,7 @@ fn decompress_chunk(
     expected_crc: u32,
     payload: &[u8],
     apotheosis_hdr: Option<&ApotheosisHeader>,
+    gm_dict: Option<&GrandmasterDict>,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => {
@@ -3305,6 +3958,10 @@ fn decompress_chunk(
                 ));
             }
             payload.to_vec()
+        }
+        FLAG_GRANDMASTER => {
+            decompress_grandmaster_chunk(payload, orig_len, apotheosis_hdr, gm_dict)
+                .map_err(|e| corrupt_err("GRANDMASTER", e))?
         }
         FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr)
             .map_err(|e| corrupt_err("APOTHEOSIS", e))?,
@@ -3668,6 +4325,7 @@ fn compress_path(
     output: &Path,
     threads: usize,
     ultra: bool,
+    grandmaster: bool,
 ) -> io::Result<(u64, u64, u8, usize)> {
     let meta = fs::metadata(input)?;
     let (mode, dir_items, expected_total) = if meta.is_dir() {
@@ -3679,14 +4337,21 @@ fn compress_path(
         (MODE_SINGLE_FILE, None, meta.len())
     };
 
-    let apotheosis_hdr = if mode == MODE_SINGLE_FILE {
+    let apotheosis_hdr = if !grandmaster && mode == MODE_SINGLE_FILE {
         scan_apotheosis_header(input, expected_total, ultra)?
+    } else {
+        None
+    };
+    let gm_dict = if grandmaster && mode == MODE_SINGLE_FILE {
+        scan_grandmaster_dict(input, expected_total)?
     } else {
         None
     };
     let global_wiki: Option<GlobalWikiIndex> = None;
 
-    let chunk_cap = if ultra {
+    let chunk_cap = if grandmaster {
+        CHUNK_SIZE_GRANDMASTER
+    } else if ultra {
         CHUNK_SIZE_ULTRA
     } else {
         CHUNK_SIZE_STD
@@ -3700,19 +4365,29 @@ fn compress_path(
     if apotheosis_hdr.is_some() {
         mode_byte |= APOTHEOSIS_BIT;
     }
+    if grandmaster {
+        mode_byte |= GRANDMASTER_MODE_BIT;
+    }
     out_file.write_all(MAGIC)?;
     out_file.write_all(&[mode_byte])?;
     out_file.write_all(&expected_total.to_le_bytes())?;
     let mut comp_total = 13u64;
 
-    if let Some(ref ah) = apotheosis_hdr {
+    if grandmaster {
+        if let Some(ref gd) = gm_dict {
+            let gd_bytes = gd.serialize();
+            out_file.write_all(&(gd_bytes.len() as u64).to_le_bytes())?;
+            out_file.write_all(&gd_bytes)?;
+            comp_total += 8 + gd_bytes.len() as u64;
+        }
+    } else if let Some(ref ah) = apotheosis_hdr {
         let ah_bytes = ah.serialize();
         out_file.write_all(&(ah_bytes.len() as u64).to_le_bytes())?;
         out_file.write_all(&ah_bytes)?;
         comp_total += 8 + ah_bytes.len() as u64;
     }
 
-    let max_sais_workers = if ultra {
+    let max_sais_workers = if ultra || grandmaster {
         num_threads
     } else {
         MAX_CONCURRENT_SAIS_WORKERS_STD
@@ -3727,6 +4402,7 @@ fn compress_path(
             let (rx, tx) = (Arc::clone(&shared_rx), res_tx.clone());
             let gw_worker = global_wiki.clone();
             let ah_worker = apotheosis_hdr.clone();
+            let gd_worker = gm_dict.clone();
             let sem_worker = Arc::clone(&sais_sem);
             thread::spawn(move || {
                 let mut lz = FastLzMatcher::new(ultra);
@@ -3735,8 +4411,10 @@ fn compress_path(
                         &raw,
                         &mut lz,
                         ultra,
+                        grandmaster,
                         gw_worker.as_ref(),
                         ah_worker.as_ref(),
+                        gd_worker.as_ref(),
                         &sem_worker,
                     );
                     drop(raw);
@@ -3779,7 +4457,12 @@ fn compress_path(
 
 fn read_archive_header<R: Read>(
     reader: &mut R,
-) -> io::Result<(u8, u64, Option<ApotheosisHeader>)> {
+) -> io::Result<(
+    u8,
+    u64,
+    Option<ApotheosisHeader>,
+    Option<GrandmasterDict>,
+)> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -3789,12 +4472,23 @@ fn read_archive_header<R: Read>(
     reader.read_exact(&mut mode_b)?;
     let mut total_b = [0u8; 8];
     reader.read_exact(&mut total_b)?;
-    let mode = mode_b[0] & !(ULTRA_MODE_BIT | GLOBAL_WIKI_BIT | APOTHEOSIS_BIT);
+    let mode = mode_b[0]
+        & !(ULTRA_MODE_BIT | GLOBAL_WIKI_BIT | APOTHEOSIS_BIT | GRANDMASTER_MODE_BIT);
+    let has_grandmaster = (mode_b[0] & GRANDMASTER_MODE_BIT) != 0;
     let has_global_wiki = (mode_b[0] & GLOBAL_WIKI_BIT) != 0;
     let has_apotheosis = (mode_b[0] & APOTHEOSIS_BIT) != 0;
     let expected_total = u64::from_le_bytes(total_b);
 
-    let apotheosis_hdr = if has_apotheosis {
+    let mut gm_dict: Option<GrandmasterDict> = None;
+    let apotheosis_hdr = if has_grandmaster {
+        let mut len_b = [0u8; 8];
+        reader.read_exact(&mut len_b)?;
+        let gd_len = u64::from_le_bytes(len_b) as usize;
+        let mut gd_bytes = vec![0u8; gd_len];
+        reader.read_exact(&mut gd_bytes)?;
+        gm_dict = Some(GrandmasterDict::deserialize(&gd_bytes)?);
+        None
+    } else if has_apotheosis {
         let mut len_b = [0u8; 8];
         reader.read_exact(&mut len_b)?;
         let ah_len = u64::from_le_bytes(len_b) as usize;
@@ -3813,12 +4507,13 @@ fn read_archive_header<R: Read>(
         None
     };
 
-    Ok((mode, expected_total, apotheosis_hdr))
+    Ok((mode, expected_total, apotheosis_hdr, gm_dict))
 }
 
 struct ChunkStreamDecoder<'a, R: Read> {
     reader: &'a mut R,
     apotheosis_hdr: Option<ApotheosisHeader>,
+    gm_dict: Option<GrandmasterDict>,
     cur_buf: Vec<u8>,
     cur_pos: usize,
     done: bool,
@@ -3845,6 +4540,7 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
             crc,
             &payload,
             self.apotheosis_hdr.as_ref(),
+            self.gm_dict.as_ref(),
         )?;
         self.cur_pos = 0;
         Ok(true)
@@ -3897,10 +4593,11 @@ impl<'a, R: Read> ChunkStreamDecoder<'a, R> {
 
 fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, apotheosis_hdr, gm_dict) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
         apotheosis_hdr,
+        gm_dict,
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -3961,10 +4658,11 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
 
 fn list_archive(input: &Path) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(input)?);
-    let (mode, expected_total, apotheosis_hdr) = read_archive_header(&mut reader)?;
+    let (mode, expected_total, apotheosis_hdr, gm_dict) = read_archive_header(&mut reader)?;
     let mut stream = ChunkStreamDecoder {
         reader: &mut reader,
         apotheosis_hdr,
+        gm_dict,
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -4031,12 +4729,14 @@ fn run() -> io::Result<()> {
         "c" => {
             let threads = parse_threads(&args[4..]);
             let ultra = args[4..].iter().any(|a| a == "--ultra");
+            let grandmaster = args[4..].iter().any(|a| a == "--grandmaster");
             let t0 = Instant::now();
             let (orig, comp, mode, chunks) = compress_path(
                 Path::new(&args[2]),
                 Path::new(&args[3]),
                 threads,
                 ultra,
+                grandmaster,
             )?;
             println!(
                 "Compressed {} -> {} ({} mode, {} chunks, {} threads): {} -> {} bytes ({:.2}%, {:.2} MB/s)",
@@ -4069,12 +4769,14 @@ fn run() -> io::Result<()> {
             let src = Path::new(&args[2]);
             let threads = parse_threads(&args[3..]);
             let ultra = args[3..].iter().any(|a| a == "--ultra");
+            let grandmaster = args[3..].iter().any(|a| a == "--grandmaster");
             let tmp = env::temp_dir().join(format!("ifc_bench_{}", std::process::id()));
             fs::create_dir_all(&tmp)?;
             let arc = tmp.join("b.ifc");
             let rst = tmp.join("r");
             let t0 = Instant::now();
-            let (orig, comp, _, chunks) = compress_path(src, &arc, threads, ultra)?;
+            let (orig, comp, _, chunks) =
+                compress_path(src, &arc, threads, ultra, grandmaster)?;
             let cs = t0.elapsed().as_secs_f64().max(1e-6);
             let t1 = Instant::now();
             let (_, mode, _) = decompress_path(&arc, &rst)?;
