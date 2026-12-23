@@ -2764,8 +2764,21 @@ fn compress_grandmaster_chunk(
         t1.elapsed().as_secs_f64()
     );
 
+    const FOLD_SLICE_SIZE: usize = 8 * 1024 * 1024;
     let t2 = Instant::now();
-    let folded = apotheosis_fold(&reordered, apotheosis_hdr);
+    eprintln!(
+        "[GM Step 2/4] Folding {} bytes in 8 MiB slices...",
+        reordered.len()
+    );
+    let mut folded = Vec::with_capacity(reordered.len());
+    let mut offset = 0usize;
+    while offset < reordered.len() {
+        let end = (offset + FOLD_SLICE_SIZE).min(reordered.len());
+        let folded_slice = apotheosis_fold(&reordered[offset..end], apotheosis_hdr);
+        folded.extend_from_slice(&folded_slice);
+        drop(folded_slice);
+        offset = end;
+    }
     let folded_len = folded.len();
     drop(reordered);
     eprintln!(
@@ -2775,6 +2788,10 @@ fn compress_grandmaster_chunk(
     );
 
     let t3 = Instant::now();
+    eprintln!(
+        "[GM Step 3/4] Tokenizing {} folded bytes...",
+        folded_len
+    );
     let tokens = grandmaster_tokenize(&folded, gm_dict);
     let token_count = tokens.len();
     drop(folded);
@@ -2785,6 +2802,10 @@ fn compress_grandmaster_chunk(
     );
 
     let t4 = Instant::now();
+    eprintln!(
+        "[GM Step 4/4] Building token bytes & starting BWT for {} tokens...",
+        token_count
+    );
     let mut tok_bytes = Vec::with_capacity(token_count * 2);
     for &t in &tokens {
         tok_bytes.extend_from_slice(&t.to_le_bytes());
@@ -2797,6 +2818,10 @@ fn compress_grandmaster_chunk(
         bwt_encode(&tok_bytes)
     };
     drop(tok_bytes);
+    eprintln!(
+        "[GM Step 4/4] BWT complete ({} bytes), running WFC+RangeCoder...",
+        bwt_col.len()
+    );
 
     let rle = wfc_rle0_encode(&bwt_col);
     drop(bwt_col);
