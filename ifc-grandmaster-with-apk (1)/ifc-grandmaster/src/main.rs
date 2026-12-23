@@ -1903,12 +1903,17 @@ fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
     let mut i = 0usize;
     let mut pos = 0usize;
 
-    let mut emit_one = |b: u8, idx: usize, dst: &mut Vec<u8>| {
-        if pos > 0 && (pos & 0x3FF) == 0 {
-            for w in &mut weight {
+    let emit_one = |order: &mut [u8; 256],
+                    weight: &mut [u32; 256],
+                    pos: &mut usize,
+                    idx: usize,
+                    dst: &mut Vec<u8>| {
+        if *pos > 0 && (*pos & 0x3FF) == 0 {
+            for w in weight.iter_mut() {
                 *w >>= 1;
             }
         }
+        let b = order[idx];
         dst.push(b);
         weight[b as usize] = weight[b as usize].saturating_add(16);
         let mut cur = idx;
@@ -1921,7 +1926,7 @@ fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
                 break;
             }
         }
-        pos += 1;
+        *pos += 1;
     };
 
     while i < symbols.len() {
@@ -1939,13 +1944,11 @@ fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "WFC RLE0 overrun"));
             }
             for _ in 0..run {
-                let b = order[0];
-                emit_one(b, 0, &mut out);
+                emit_one(&mut order, &mut weight, &mut pos, 0, &mut out);
             }
         } else if (2..=256).contains(&s) {
             let idx = (s - 1) as usize;
-            let b = order[idx];
-            emit_one(b, idx, &mut out);
+            emit_one(&mut order, &mut weight, &mut pos, idx, &mut out);
             i += 1;
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad WFC symbol"));
