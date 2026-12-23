@@ -4299,7 +4299,8 @@ impl FastLzMatcher {
     fn compress_lz77(&mut self, data: &[u8]) -> LzTokenStream {
         let n = data.len();
         self.head.fill(-1);
-        self.prev[..n.min(self.prev.len())].fill(-1);
+        let limit = n.min(self.prev.len());
+        self.prev[..limit].fill(-1);
         let mut out = LzTokenStream {
             literals: Vec::with_capacity(n / 2),
             token_types: Vec::with_capacity(n / 2),
