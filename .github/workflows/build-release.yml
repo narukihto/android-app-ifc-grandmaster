@@ -16,6 +16,7 @@ jobs:
   benchmark-enwik9:
     name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra)
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     defaults:
       run:
         working-directory: ${{ env.PROJECT_DIR }}
@@ -23,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure 12GB Swap Space to prevent OOM (Exit 137)
+      - name: Configure 12GB Swap Space to prevent OOM
         run: |
           sudo swapoff -a || true
           sudo fallocate -l 12G /mnt/swapfile
@@ -46,10 +47,19 @@ jobs:
           unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
           ls -lh /tmp/hutter/enwik9
 
-      - name: Run IFC Grandmaster (--ultra --threads 2) on enwik9
+      - name: Run IFC Grandmaster (--ultra --threads 2) with Live Monitor
         run: |
           START_TIME=$(date +%s)
-          ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 2 --ultra
+          nice -n 10 ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 2 --ultra &
+          PID=$!
+          while kill -0 $PID 2>/dev/null; do
+            sleep 120
+            ELAPSED=$(( $(date +%s) - START_TIME ))
+            CUR_SIZE=$(ls -lh /tmp/hutter/enwik9.ifc 2>/dev/null | awk '{print $5}' || echo "0B")
+            FREE_MEM=$(free -m | awk '/Mem:/ {print $4 "MB"}')
+            echo "[Progress ${ELAPSED}s] Current archive size: $CUR_SIZE | Free RAM: $FREE_MEM"
+          done
+          wait $PID
           END_TIME=$(date +%s)
           COMP_BYTES=$(stat -c%s /tmp/hutter/enwik9.ifc)
           BIN_BYTES=$(stat -c%s ./target/release/ifc)
@@ -64,5 +74,5 @@ jobs:
 
       - name: Verify lossless decompression on enwik9
         run: |
-          ./target/release/ifc d /tmp/hutter/enwik9.ifc /tmp/hutter/enwik9.restored
+          nice -n 10 ./target/release/ifc d /tmp/hutter/enwik9.ifc /tmp/hutter/enwik9.restored
           cmp -s /tmp/hutter/enwik9 /tmp/hutter/enwik9.restored && echo "VERIFIED 100% LOSSLESS MATCH!"
