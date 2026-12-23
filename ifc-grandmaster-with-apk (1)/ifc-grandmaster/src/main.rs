@@ -827,11 +827,13 @@ struct ApotheosisHeader {
 
 impl ApotheosisHeader {
     fn build(titles: Vec<Vec<u8>>, morph_vocab: Vec<Vec<u8>>) -> Self {
-        let mut title_to_id = HashMap::with_capacity(titles.len().min(APOTHEOSIS_ULTRA_MAX_TITLES) * 2);
+        let mut title_to_id =
+            HashMap::with_capacity(titles.len().min(APOTHEOSIS_ULTRA_MAX_TITLES) * 2);
         for (i, t) in titles.iter().enumerate() {
             title_to_id.entry(t.clone()).or_insert(i as u32);
         }
-        let mut word_to_id = HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_ULTRA_MAX_WORDS) * 2);
+        let mut word_to_id =
+            HashMap::with_capacity(morph_vocab.len().min(APOTHEOSIS_ULTRA_MAX_WORDS) * 2);
         for (i, w) in morph_vocab.iter().enumerate() {
             word_to_id.entry(w.clone()).or_insert(i as u16);
         }
@@ -872,7 +874,10 @@ impl ApotheosisHeader {
 
     fn deserialize(data: &[u8]) -> io::Result<Self> {
         if data.len() < 10 || &data[0..4] != b"APTH" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad ApotheosisHeader"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bad ApotheosisHeader",
+            ));
         }
         let body = &data[..data.len() - 4];
         let expected_crc = u32::from_le_bytes([
@@ -882,12 +887,18 @@ impl ApotheosisHeader {
             data[data.len() - 1],
         ]);
         if crc32(body) != expected_crc {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ApotheosisHeader CRC32 mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ApotheosisHeader CRC32 mismatch",
+            ));
         }
         let mut off = 4usize;
         let t_count = read_varint(body, &mut off)? as usize;
         if t_count > APOTHEOSIS_ULTRA_MAX_TITLES * 2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Title count overflow"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Title count overflow",
+            ));
         }
         let mut titles = Vec::with_capacity(t_count);
         let mut prev: Vec<u8> = Vec::new();
@@ -895,7 +906,10 @@ impl ApotheosisHeader {
             let prefix = read_varint(body, &mut off)? as usize;
             let suffix_len = read_varint(body, &mut off)? as usize;
             if prefix > prev.len() || off + suffix_len > body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupt front-coded title"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt front-coded title",
+                ));
             }
             let mut cur = Vec::with_capacity(prefix + suffix_len);
             cur.extend_from_slice(&prev[..prefix]);
@@ -906,13 +920,19 @@ impl ApotheosisHeader {
         }
         let w_count = read_varint(body, &mut off)? as usize;
         if w_count > APOTHEOSIS_ULTRA_MAX_WORDS * 2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Morph vocab overflow"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Morph vocab overflow",
+            ));
         }
         let mut morph_vocab = Vec::with_capacity(w_count);
         for _ in 0..w_count {
             let wlen = read_varint(body, &mut off)? as usize;
             if off + wlen > body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupt morph word"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt morph word",
+                ));
             }
             morph_vocab.push(body[off..off + wlen].to_vec());
             off += wlen;
@@ -944,7 +964,11 @@ fn split_morphological_tokens<'a>(tok: &'a [u8], out: &mut Vec<&'a [u8]>) {
     }
 }
 
-fn scan_apotheosis_header(path: &Path, file_size: u64, ultra: bool) -> io::Result<Option<ApotheosisHeader>> {
+fn scan_apotheosis_header(
+    path: &Path,
+    file_size: u64,
+    ultra: bool,
+) -> io::Result<Option<ApotheosisHeader>> {
     if file_size < 1024 * 1024 {
         return Ok(None);
     }
@@ -1088,7 +1112,10 @@ impl GlobalWikiIndex {
     }
     fn deserialize(data: &[u8]) -> io::Result<Self> {
         if data.len() < 5 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short GlobalWikiIndex"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short GlobalWikiIndex",
+            ));
         }
         let body = &data[..data.len() - 4];
         let expected_crc = u32::from_le_bytes([
@@ -1098,7 +1125,10 @@ impl GlobalWikiIndex {
             data[data.len() - 1],
         ]);
         if crc32(body) != expected_crc {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "GlobalWikiIndex CRC32 mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GlobalWikiIndex CRC32 mismatch",
+            ));
         }
         let mut off = 0usize;
         let count = read_varint(body, &mut off)? as usize;
@@ -1106,7 +1136,10 @@ impl GlobalWikiIndex {
         for _ in 0..count {
             let tlen = read_varint(body, &mut off)? as usize;
             if off + tlen > body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated title"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated title",
+                ));
             }
             titles.push(body[off..off + tlen].to_vec());
             off += tlen;
@@ -1171,12 +1204,7 @@ fn reorder_pages_in_chunk(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
     (out, perm)
 }
 
-fn reorder_pages_in_chunk_gm(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
-    reorder_pages_in_chunk_zero_copy(raw)
-}
-
 fn reorder_pages_in_chunk_zero_copy(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
-    let t1 = Instant::now();
     let mut spans: Vec<PageSpan> = Vec::new();
     let mut cursor = 0usize;
     while let Some(p_start) = find_subslice(raw, b"<page>", cursor) {
@@ -1204,12 +1232,6 @@ fn reorder_pages_in_chunk_zero_copy(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, u
     }
 
     spans.sort_unstable_by_key(|p| p.simhash);
-
-    eprintln!(
-        "[GM Step 1/4] Reordered {} pages in {:.2}s",
-        page_count,
-        t1.elapsed().as_secs_f64()
-    );
 
     let mut out = Vec::with_capacity(raw.len());
     let mut perm = Vec::with_capacity(page_count);
@@ -1445,7 +1467,10 @@ fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Res
             }
             OP_TEMPLATE_FIELD => {
                 if pos >= input.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated template"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Truncated template",
+                    ));
                 }
                 let fid = input[pos] as usize;
                 pos += 1;
@@ -1469,20 +1494,26 @@ fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Res
             }
             OP_TABLE_TRANSPOSE => {
                 if pos + 3 > input.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated table hdr"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Truncated table hdr",
+                    ));
                 }
                 let rows = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
                 let cols = input[pos + 2] as usize;
                 pos += 3;
-                let total_cells = rows
-                    .checked_mul(cols)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Table size overflow"))?;
+                let total_cells = rows.checked_mul(cols).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Table size overflow")
+                })?;
                 let mut cells = vec![Vec::new(); total_cells];
                 for c in 0..cols {
                     for r in 0..rows {
                         let clen = read_varint(input, &mut pos)? as usize;
                         if pos + clen > input.len() {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated table cell"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Truncated table cell",
+                            ));
                         }
                         cells[r * cols + c] = input[pos..pos + clen].to_vec();
                         pos += clen;
@@ -1622,7 +1653,10 @@ fn revert_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> io::R
                 let (top1, top2) = gate.predict();
                 let wid = if op == OP_TRIGRAM_TOP1 { top1 } else { top2 };
                 if wid == u16::MAX {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Unseeded trigram slot"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unseeded trigram slot",
+                    ));
                 }
                 let word = hdr.morph_vocab.get(wid as usize).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Bad trigram word_id")
@@ -1945,7 +1979,10 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
         }
     }
     if out.len() != expected_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "MTF length mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MTF length mismatch",
+        ));
     }
     Ok(out)
 }
@@ -2047,7 +2084,10 @@ fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
                 i += 1;
             }
             if out.len() + run > expected_len {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "WFC RLE0 overrun"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WFC RLE0 overrun",
+                ));
             }
             for _ in 0..run {
                 emit_one(&mut order, &mut weight, &mut pos, 0, &mut out);
@@ -2061,7 +2101,10 @@ fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
         }
     }
     if out.len() != expected_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "WFC length mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WFC length mismatch",
+        ));
     }
     Ok(out)
 }
@@ -2231,7 +2274,9 @@ impl OnlineByteNeuralPredictor {
         let err = ((target_p - avg_p) >> 4).clamp(-64, 64);
 
         let t_idx = self.direct_feature_idx(history, hist_pos, target_sym);
-        self.weights[t_idx] = self.weights[t_idx].saturating_add(err + 2).clamp(-65536, 65536);
+        self.weights[t_idx] = self.weights[t_idx]
+            .saturating_add(err + 2)
+            .clamp(-65536, 65536);
 
         let b = (target_sym & 0xFF) as u8;
         if b == b'<' {
@@ -2378,7 +2423,6 @@ impl ContextMixer4Head {
     }
 }
 
-#[allow(dead_code)]
 struct ContextMixer6Head {
     order0: Fenwick258,
     order1: Vec<Fenwick258>,
@@ -2395,7 +2439,6 @@ struct ContextMixer6Head {
     hist_pos: usize,
 }
 
-#[allow(dead_code)]
 impl ContextMixer6Head {
     fn new() -> Self {
         Self {
@@ -2522,7 +2565,8 @@ impl ContextMixer6Head {
 
         let bucket = (((avg.max(0) as i64) * 63) / (RC_SCALE as i64)).clamp(0, 63) as usize;
         let target_bias = (((p[4] - avg) >> 6) as i16).clamp(-256, 256);
-        self.apm_bias[bucket] = ((self.apm_bias[bucket] as i32 * 7 + target_bias as i32) >> 3) as i16;
+        self.apm_bias[bucket] =
+            ((self.apm_bias[bucket] as i32 * 7 + target_bias as i32) >> 3) as i16;
 
         self.neural.update(&self.history, self.hist_pos, sym);
 
@@ -2618,7 +2662,10 @@ struct RangeDecoder64<'a> {
 impl<'a> RangeDecoder64<'a> {
     fn new(buf: &'a [u8]) -> io::Result<Self> {
         if buf.len() < 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short RangeCoder64"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short RangeCoder64",
+            ));
         }
         let mut code = 0u64;
         for &b in &buf[..8] {
@@ -2671,7 +2718,10 @@ fn apotheosis_range_encode_bwt(bwt_col: &[u8]) -> Vec<u8> {
         mixer.update(sym);
     }
     mixer.prepare_mixed_fenwick();
-    enc.encode(mixer.mixed_fw.prefix_sum(256), mixer.mixed_fw.freqs[256]);
+    enc.encode(
+        mixer.mixed_fw.prefix_sum(256),
+        mixer.mixed_fw.freqs[256],
+    );
     drop(mixer);
     enc.finish()
 }
@@ -2702,7 +2752,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer4Head) -> Vec<u8> {
+fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer64Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
         mixer.prepare_mixed_fenwick();
@@ -2711,14 +2761,17 @@ fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer4Head) -
         mixer.update(sym);
     }
     mixer.prepare_mixed_fenwick();
-    enc.encode(mixer.mixed_fw.prefix_sum(256), mixer.mixed_fw.freqs[256]);
+    enc.encode(
+        mixer.mixed_fw.prefix_sum(256),
+        mixer.mixed_fw.freqs[256],
+    );
     enc.finish()
 }
 
 fn grandmaster_range_decode_bwt(
     payload: &[u8],
     expected_len: usize,
-    mixer: &mut ContextMixer4Head,
+    mixer: &mut ContextMixer64Head,
 ) -> io::Result<Vec<u8>> {
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
@@ -2746,24 +2799,25 @@ fn grandmaster_range_decode_bwt(
 fn compress_grandmaster_chunk(
     chunk_idx: usize,
     raw: &[u8],
-    _apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
-    mixer: &mut ContextMixer4Head,
+    mixer: &mut ContextMixer64Head,
 ) -> CompressedChunk {
     eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
+    // الخطوة 1/3: ترتيب الصفحات بدون نسخ إضافي
     let t1 = Instant::now();
-    let (reordered, perm, page_count) = reorder_pages_in_chunk_gm(raw);
+    let (reordered, perm, page_count) = reorder_pages_in_chunk_zero_copy(raw);
     eprintln!(
         "[GM Step 1/3] Reordered {} pages in {:.2}s",
         page_count,
         t1.elapsed().as_secs_f64()
     );
 
+    // الخطوة 2/3: الترميز بالقاموس العالمي (32,768 عبارة) وتحرير reordered فوراً
     let t2 = Instant::now();
     let tokens = grandmaster_tokenize(&reordered, gm_dict);
     let token_count = tokens.len();
@@ -2774,6 +2828,7 @@ fn compress_grandmaster_chunk(
         t2.elapsed().as_secs_f64()
     );
 
+    // الخطوة 3/3: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
     let t3 = Instant::now();
     let mut tok_bytes = Vec::with_capacity(token_count * 2);
     for &t in &tokens {
@@ -2790,6 +2845,7 @@ fn compress_grandmaster_chunk(
 
     let rle = wfc_rle0_encode(&bwt_col);
     drop(bwt_col);
+
     let mut rle_bytes = Vec::with_capacity(rle.len() * 2);
     for s in &rle {
         rle_bytes.extend_from_slice(&s.to_le_bytes());
@@ -2799,6 +2855,7 @@ fn compress_grandmaster_chunk(
     let rle_byte_len = rle_bytes.len() as u32;
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
+
     let comp_len = coded.len();
     eprintln!(
         "[GM Step 3/3] BWT+Encoded to {} bytes in {:.2}s",
@@ -2852,9 +2909,8 @@ fn compress_grandmaster_chunk(
 fn decompress_grandmaster_chunk(
     payload: &[u8],
     orig_len: usize,
-    _apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
-    mixer: &mut ContextMixer4Head,
+    mixer: &mut ContextMixer6Head,
 ) -> io::Result<Vec<u8>> {
     if payload.len() < 9 {
         return Err(io::Error::new(
@@ -2879,7 +2935,10 @@ fn decompress_grandmaster_chunk(
         ]) as usize;
         off += 4;
         if off + plen * 2 > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm table"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short perm table",
+            ));
         }
         let mut p = Vec::with_capacity(plen);
         for _ in 0..plen {
@@ -2924,6 +2983,7 @@ fn decompress_grandmaster_chunk(
         ));
     }
 
+    // عكس الخطوة 3/3: RangeDecode + wfc_rle0_decode + bwt_decode
     let mut rle_bytes =
         grandmaster_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, mixer)?;
     rle_bytes.truncate(rle_byte_len);
@@ -2933,17 +2993,24 @@ fn decompress_grandmaster_chunk(
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     drop(rle_bytes);
+
     let bwt_col = wfc_rle0_decode(&rle, tok_byte_len)?;
     drop(rle);
+
     let tok_bytes = bwt_decode(&bwt_col, primary_idx)?;
     drop(bwt_col);
+
+    // عكس الخطوة 2/3: grandmaster_untokenize
     let tokens: Vec<u16> = tok_bytes
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     drop(tok_bytes);
+
     let reordered = grandmaster_untokenize(&tokens, gm_dict)?;
     drop(tokens);
+
+    // عكس الخطوة 1/3: استعادة ترتيب الصفحات
     let restored = if let Some(p) = perm {
         restore_pages_order(&reordered, &p)?
     } else {
@@ -3034,7 +3101,10 @@ fn decompress_apotheosis_chunk(
         ]) as usize;
         off += 4;
         if off + plen * 2 > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm table"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short perm table",
+            ));
         }
         let mut p = Vec::with_capacity(plen);
         for _ in 0..plen {
@@ -3200,7 +3270,10 @@ fn encode_bwt_mtf_rle0_rans(
 
 fn decode_bwt_mtf_rle0_rans(payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() < 8 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short stream hdr"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short stream hdr",
+        ));
     }
     let expected_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     let num_blocks = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
@@ -3208,11 +3281,17 @@ fn decode_bwt_mtf_rle0_rans(payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected_len);
     for _ in 0..num_blocks {
         if off + 12 > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short stream blk"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short stream blk",
+            ));
         }
-        let block_len =
-            u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]])
-                as usize;
+        let block_len = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
         let primary_idx = u32::from_le_bytes([
             payload[off + 4],
             payload[off + 5],
@@ -3277,7 +3356,10 @@ fn compress_omega_max_chunk(
 
 fn decompress_omega_max_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u8>> {
     if payload.len() < 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short OMEGA hdr"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short OMEGA hdr",
+        ));
     }
     let stage1_tag = payload[0];
     let encoded_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
@@ -3305,24 +3387,36 @@ fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
     for _ in 0..count {
         if off >= data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ dict"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated VQ dict",
+            ));
         }
         let len = data[off] as usize;
         off += 1;
         if off + len > data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ tok"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated VQ tok",
+            ));
         }
         dict.push(&data[off..off + len]);
         off += len;
     }
     if off + 4 > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ len"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated VQ len",
+        ));
     }
     let body_len =
         u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
     off += 4;
     if off + body_len > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ body"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated VQ body",
+        ));
     }
     let body = &data[off..off + body_len];
     let tier2_limit = VQ_TIER1_COUNT + VQ_TIER2_COUNT;
@@ -3336,7 +3430,10 @@ fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
         } else if b == VQ_ESC_BYTE {
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ esc"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated VQ esc",
+                ));
             }
             out.push(body[i]);
             i += 1;
@@ -3351,7 +3448,10 @@ fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             let hi = (b - VQ_TIER2_BASE) as usize;
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ tier2"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated VQ tier2",
+                ));
             }
             let idx = VQ_TIER1_COUNT + (hi << 8) + (body[i] as usize);
             out.extend_from_slice(
@@ -3361,7 +3461,10 @@ fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             i += 1;
         } else if b == VQ_TIER3_BASE {
             if i + 2 >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated VQ tier3"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated VQ tier3",
+                ));
             }
             let idx = tier2_limit + ((body[i + 1] as usize) << 8) + (body[i + 2] as usize);
             out.extend_from_slice(
@@ -3370,11 +3473,17 @@ fn vq_wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             );
             i += 3;
         } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved VQ byte"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reserved VQ byte",
+            ));
         }
     }
     if out.len() != expected_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "VQ length mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "VQ length mismatch",
+        ));
     }
     Ok(out)
 }
@@ -3501,7 +3610,10 @@ fn multi_table_rans_decode_with_max(payload: &[u8], max_tables: usize) -> io::Re
     let sel_count = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
     let mut off = 9 + sel_count;
     if off + num_tables * MT_ALPHABET_SIZE * 2 + 4 > payload.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Short MT tables"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short MT tables",
+        ));
     }
     let selectors = &payload[9..off];
     let mut table_freqs = Vec::with_capacity(num_tables);
@@ -3559,31 +3671,46 @@ fn multi_table_rans_decode_with_max(payload: &[u8], max_tables: usize) -> io::Re
 
 fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WRT payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty WRT payload",
+        ));
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
     let mut dict: Vec<&[u8]> = Vec::with_capacity(count);
     for _ in 0..count {
         if off >= data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT dict"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WRT dict",
+            ));
         }
         let len = data[off] as usize;
         off += 1;
         if off + len > data.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT token"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated WRT token",
+            ));
         }
         dict.push(&data[off..off + len]);
         off += len;
     }
     if off + 4 > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body len"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WRT body len",
+        ));
     }
     let body_len =
         u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
     off += 4;
     if off + body_len > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT body"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated WRT body",
+        ));
     }
     let body = &data[off..off + body_len];
     let mut out = Vec::with_capacity(expected_len);
@@ -3596,7 +3723,10 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
         } else if b == WRT_ESC_BYTE {
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT escape"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated WRT escape",
+                ));
             }
             out.push(body[i]);
             i += 1;
@@ -3611,7 +3741,10 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             let hi = (b - WRT_TIER2_BASE) as usize;
             i += 1;
             if i >= body.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated WRT tier2"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated WRT tier2",
+                ));
             }
             let idx = WRT_TIER1_COUNT + (hi << 8) + (body[i] as usize);
             out.extend_from_slice(
@@ -3620,11 +3753,17 @@ fn wrt_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
             );
             i += 1;
         } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reserved WRT byte"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reserved WRT byte",
+            ));
         }
     }
     if out.len() != expected_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "WRT length mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WRT length mismatch",
+        ));
     }
     Ok(out)
 }
@@ -3642,9 +3781,12 @@ fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u
         if off + 12 > payload.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT blk"));
         }
-        let block_len =
-            u32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]])
-                as usize;
+        let block_len = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
         let primary_idx = u32::from_le_bytes([
             payload[off + 4],
             payload[off + 5],
@@ -3659,7 +3801,10 @@ fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u
         ]) as usize;
         off += 12;
         if off + coded_len > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Short BWT payload"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short BWT payload",
+            ));
         }
         let rle = multi_table_rans_decode_with_max(&payload[off..off + coded_len], BWT_NUM_TABLES)?;
         off += coded_len;
@@ -3670,13 +3815,19 @@ fn decompress_bwt_wrt_chunk(payload: &[u8], orig_len: usize) -> io::Result<Vec<u
         stage1_data.extend_from_slice(&decoded);
     }
     if stage1_data.len() != stage1_len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Stage1 len"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Stage1 len",
+        ));
     }
     match stage1_tag {
         0 => Ok(stage1_data),
         1 => wrt_decode(&stage1_data, orig_len),
         2 => Ok(delta_decode(&stage1_data)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Bad stage1 tag")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Bad stage1 tag",
+        )),
     }
 }
 
@@ -3711,7 +3862,10 @@ fn text_fold_decode(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
 
 fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty WORD_FAST"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty WORD_FAST",
+        ));
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
@@ -3782,7 +3936,10 @@ fn fast_word_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
 
 fn dyn_dict_decode(data: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
     if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty DICT_CM"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty DICT_CM",
+        ));
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
     let mut off = 2usize;
@@ -4164,12 +4321,12 @@ fn compress_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
-    gm_mixer: Option<&mut ContextMixer4Head>,
+    gm_mixer: Option<&mut ContextMixer6Head>,
     chunk_idx: usize,
 ) -> CompressedChunk {
     if grandmaster {
         let m = gm_mixer.expect("grandmaster mixer required");
-        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, gm_dict, sais_sem, m);
+        return compress_grandmaster_chunk(chunk_idx, raw, gm_dict, sais_sem, m);
     }
 
     let orig_len = raw.len() as u32;
@@ -4337,7 +4494,7 @@ fn decompress_chunk(
     payload: &[u8],
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
-    gm_mixer: &mut ContextMixer4Head,
+    gm_mixer: &mut ContextMixer6Head,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => {
@@ -4349,18 +4506,14 @@ fn decompress_chunk(
             }
             payload.to_vec()
         }
-        FLAG_GRANDMASTER => {
-            decompress_grandmaster_chunk(payload, orig_len, apotheosis_hdr, gm_dict, gm_mixer)
-                .map_err(|e| corrupt_err("GRANDMASTER", e))?
-        }
+        FLAG_GRANDMASTER => decompress_grandmaster_chunk(payload, orig_len, gm_dict, gm_mixer)
+            .map_err(|e| corrupt_err("GRANDMASTER", e))?,
         FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr)
             .map_err(|e| corrupt_err("APOTHEOSIS", e))?,
-        FLAG_OMEGA_MAX => {
-            decompress_omega_max_chunk(payload, orig_len).map_err(|e| corrupt_err("OMEGA_MAX", e))?
-        }
-        FLAG_BWT_WRT => {
-            decompress_bwt_wrt_chunk(payload, orig_len).map_err(|e| corrupt_err("BWT_WRT", e))?
-        }
+        FLAG_OMEGA_MAX => decompress_omega_max_chunk(payload, orig_len)
+            .map_err(|e| corrupt_err("OMEGA_MAX", e))?,
+        FLAG_BWT_WRT => decompress_bwt_wrt_chunk(payload, orig_len)
+            .map_err(|e| corrupt_err("BWT_WRT", e))?,
         FLAG_HYBRID_FAST => {
             if payload.len() < 5 {
                 return Err(corrupt_err(
@@ -4424,7 +4577,10 @@ fn decompress_chunk(
             if sub_fmt != 1 {
                 return Err(corrupt_err(
                     "ZLIB_UNWRAP",
-                    io::Error::new(io::ErrorKind::InvalidData, "Unsupported legacy zlib format"),
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported legacy zlib format",
+                    ),
                 ));
             }
             let unwrapped = decode_hybrid_fast_payload(&payload[5..], unw_len)
@@ -4787,19 +4943,24 @@ fn compress_path(
     let sais_sem = Arc::new(SaisSemaphore::new(max_sais_workers));
 
     if grandmaster {
-        let mut gm_mixer = ContextMixer4Head::new();
+        let mut gm_mixer = ContextMixer6Head::new();
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
         let input_owned = input.to_path_buf();
         let (streamed, chunks_written) = thread::scope(|s| {
             let prod = s.spawn(|| {
-                stream_input_into_chunks(&input_owned, mode, dir_items.as_deref(), chunk_cap, job_tx)
+                stream_input_into_chunks(
+                    &input_owned,
+                    mode,
+                    dir_items.as_deref(),
+                    chunk_cap,
+                    job_tx,
+                )
             });
             let mut count = 0usize;
             while let Ok((seq, raw)) = job_rx.recv() {
                 let c = compress_grandmaster_chunk(
                     seq,
                     &raw,
-                    apotheosis_hdr.as_ref(),
                     gm_dict.as_ref(),
                     &sais_sem,
                     &mut gm_mixer,
@@ -4944,7 +5105,7 @@ struct ChunkStreamDecoder<'a, R: Read> {
     reader: &'a mut R,
     apotheosis_hdr: Option<ApotheosisHeader>,
     gm_dict: Option<GrandmasterDict>,
-    gm_mixer: ContextMixer4Head,
+    gm_mixer: ContextMixer6Head,
     cur_buf: Vec<u8>,
     cur_pos: usize,
     done: bool,
@@ -5030,7 +5191,7 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
         reader: &mut reader,
         apotheosis_hdr,
         gm_dict,
-        gm_mixer: ContextMixer4Head::new(),
+        gm_mixer: ContextMixer6Head::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -5096,7 +5257,7 @@ fn list_archive(input: &Path) -> io::Result<()> {
         reader: &mut reader,
         apotheosis_hdr,
         gm_dict,
-        gm_mixer: ContextMixer4Head::new(),
+        gm_mixer: ContextMixer6Head::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
