@@ -64,6 +64,8 @@ const ESCAPE_BYTE: u8 = 0x1B;
 const GM_DICT_MAX_ENTRIES: usize = 32_768;
 const GM_FREQ_CAP: usize = 1_500_000;
 const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
+const GM_TOKEN_MAX_CANDIDATES: usize = 16;
+const GM_SIMHASH_WINDOW: usize = 1024;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
 const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
@@ -434,14 +436,25 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// GRANDMASTER GLOBAL DICTIONARY (PREFIX INDEX [Vec<u16>; 65536] + ZERO-ESCAPE)
+// GRANDMASTER GLOBAL DICTIONARY (4-BYTE INDEX + SHORT 2-3B INDEX + ZERO-ESCAPE)
 // ============================================================================
 
 #[derive(Clone)]
 struct GrandmasterDict {
     entries: Arc<Vec<Vec<u8>>>,
-    /// Fast 2-byte prefix index ([Vec<u16>; 65536]) sorted longest-entry-first.
-    prefix_index: Arc<Vec<Vec<u16>>>,
+    /// Primary 4-byte prefix index capped at GM_TOKEN_MAX_CANDIDATES longest-first.
+    prefix4_index: Arc<HashMap<u32, Vec<u16>>>,
+    /// Compact fallback index for 2-3 byte entries capped at GM_TOKEN_MAX_CANDIDATES.
+    short_index: Arc<HashMap<u32, Vec<u16>>>,
+}
+
+#[inline]
+fn pack_prefix4(slice: &[u8]) -> u32 {
+    let b0 = slice[0] as u32;
+    let b1 = slice[1] as u32;
+    let b2 = if slice.len() > 2 { slice[2] as u32 } else { 0 };
+    let b3 = if slice.len() > 3 { slice[3] as u32 } else { 0 };
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
 
 impl GrandmasterDict {
@@ -453,12 +466,20 @@ impl GrandmasterDict {
             .filter(|w| w.len() >= 2 && w.len() <= 255)
             .collect();
 
-        let mut prefix_index: Vec<Vec<u16>> = vec![Vec::new(); 65_536];
+        let mut prefix4_index: HashMap<u32, Vec<u16>> = HashMap::with_capacity(entries.len());
+        let mut short_index: HashMap<u32, Vec<u16>> = HashMap::new();
+
         for (i, w) in entries.iter().enumerate() {
-            let key = ((w[0] as usize) << 8) | (w[1] as usize);
-            prefix_index[key].push(i as u16);
+            if w.len() >= 4 {
+                let key = pack_prefix4(w);
+                prefix4_index.entry(key).or_default().push(i as u16);
+            } else {
+                let key = pack_prefix4(w);
+                short_index.entry(key).or_default().push(i as u16);
+            }
         }
-        for bucket in &mut prefix_index {
+
+        for bucket in prefix4_index.values_mut() {
             if bucket.len() > 1 {
                 bucket.sort_unstable_by(|&a, &b| {
                     entries[b as usize]
@@ -467,10 +488,24 @@ impl GrandmasterDict {
                         .then_with(|| a.cmp(&b))
                 });
             }
+            bucket.truncate(GM_TOKEN_MAX_CANDIDATES);
         }
+        for bucket in short_index.values_mut() {
+            if bucket.len() > 1 {
+                bucket.sort_unstable_by(|&a, &b| {
+                    entries[b as usize]
+                        .len()
+                        .cmp(&entries[a as usize].len())
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            bucket.truncate(GM_TOKEN_MAX_CANDIDATES);
+        }
+
         Self {
             entries: Arc::new(entries),
-            prefix_index: Arc::new(prefix_index),
+            prefix4_index: Arc::new(prefix4_index),
+            short_index: Arc::new(short_index),
         }
     }
 
@@ -659,6 +694,19 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
     Ok(Some(GrandmasterDict::build(entries)))
 }
 
+#[inline]
+fn is_gm_token_boundary(folded: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let cur = folded[i];
+    if matches!(cur, b'<' | b'[' | b'{') {
+        return true;
+    }
+    let prev = folded[i - 1];
+    prev.is_ascii_whitespace() || prev.is_ascii_punctuation()
+}
+
 /// Zero-Escape tokenization returning Vec<u16>:
 /// - 0..=255 represent raw bytes directly (no escape byte tax).
 /// - 256..=33023 represent up to 32,768 multi-word phrases/words from GrandmasterDict.
@@ -668,27 +716,45 @@ fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u1
     let n = folded.len();
 
     if let Some(d) = dict {
-        let p_index = d.prefix_index.as_slice();
+        let p4_index = d.prefix4_index.as_ref();
+        let short_index = d.short_index.as_ref();
         let entries = d.entries.as_slice();
         while i < n {
-            if i + 1 < n {
-                let key = ((folded[i] as usize) << 8) | (folded[i + 1] as usize);
-                let bucket = &p_index[key];
-                if !bucket.is_empty() {
-                    let rem = &folded[i..];
-                    let mut hit: Option<(usize, u16)> = None;
-                    for &id in bucket {
-                        let pat = &entries[id as usize];
-                        if pat.len() <= rem.len() && rem.starts_with(pat) {
-                            hit = Some((pat.len(), id));
-                            break; // bucket is sorted longest-first
+            if is_gm_token_boundary(folded, i) && i + 1 < n {
+                let rem = &folded[i..];
+                let mut matched: Option<u16> = None;
+
+                if rem.len() >= 4 {
+                    let key4 = pack_prefix4(rem);
+                    if let Some(bucket) = p4_index.get(&key4) {
+                        for &id in bucket.iter().take(GM_TOKEN_MAX_CANDIDATES) {
+                            let pat = &entries[id as usize];
+                            if pat.len() <= rem.len() && rem.starts_with(pat) {
+                                matched = Some(id);
+                                break;
+                            }
                         }
                     }
-                    if let Some((plen, id)) = hit {
-                        out.push(256u16 + id);
-                        i += plen;
-                        continue;
+                }
+
+                if matched.is_none() {
+                    let key_short = pack_prefix4(&rem[..rem.len().min(3)]);
+                    if let Some(bucket) = short_index.get(&key_short) {
+                        for &id in bucket.iter().take(GM_TOKEN_MAX_CANDIDATES) {
+                            let pat = &entries[id as usize];
+                            if pat.len() <= rem.len() && rem.starts_with(pat) {
+                                matched = Some(id);
+                                break;
+                            }
+                        }
                     }
+                }
+
+                if let Some(id) = matched {
+                    let plen = entries[id as usize].len();
+                    out.push(256u16 + id);
+                    i += plen;
+                    continue;
                 }
             }
             out.push(folded[i] as u16);
@@ -1065,6 +1131,14 @@ fn compute_simhash_64(slice: &[u8]) -> u64 {
 }
 
 fn reorder_pages_in_chunk(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
+    reorder_pages_in_chunk_with_window(raw, usize::MAX)
+}
+
+fn reorder_pages_in_chunk_gm(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
+    reorder_pages_in_chunk_with_window(raw, GM_SIMHASH_WINDOW)
+}
+
+fn reorder_pages_in_chunk_with_window(raw: &[u8], neighbor_window: usize) -> (Vec<u8>, Option<Vec<u16>>) {
     let mut pages: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     while let Some(p_start) = find_subslice(raw, b"<page>", cursor) {
@@ -1102,6 +1176,44 @@ fn reorder_pages_in_chunk(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
+
+    // Bounded O(N * min(W, N)) greedy SimHash neighbor pass for --grandmaster.
+    if neighbor_window < keyed.len() && keyed.len() > 2 {
+        let n = keyed.len();
+        let mut used = vec![false; n];
+        let mut ordered = Vec::with_capacity(n);
+        let mut cur = 0usize;
+        used[0] = true;
+        ordered.push(keyed[0]);
+        for _ in 1..n {
+            let cur_h = ordered.last().unwrap().0;
+            let search_end = (cur + neighbor_window).min(n);
+            let mut best_idx: Option<usize> = None;
+            let mut best_dist = u64::MAX;
+            for cand in (cur + 1)..search_end {
+                if !used[cand] {
+                    let dist = (keyed[cand].0 ^ cur_h).count_ones() as u64;
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_idx = Some(cand);
+                        if dist == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let next_idx = best_idx.unwrap_or_else(|| {
+                (cur + 1..n)
+                    .find(|&k| !used[k])
+                    .or_else(|| (0..n).find(|&k| !used[k]))
+                    .unwrap()
+            });
+            used[next_idx] = true;
+            ordered.push(keyed[next_idx]);
+            cur = next_idx;
+        }
+        keyed = ordered;
+    }
 
     let mut out = Vec::with_capacity(raw.len());
     let mut perm = Vec::with_capacity(pages.len());
@@ -1843,7 +1955,6 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
 }
 
 /// Weighted Frequency Count (WFC) + bijective zero-RLE used strictly in --grandmaster.
-/// Preserves rank stability better than MTF by weighting symbol recency.
 fn wfc_rle0_encode(input: &[u8]) -> Vec<u16> {
     let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
     let mut weight: [u32; 256] = [0; 256];
@@ -2043,8 +2154,6 @@ impl Fenwick258 {
     }
 }
 
-/// Deterministic fixed-memory (< 2 MB) direct-context online neural predictor.
-/// Conditioned on the last 4 consecutive symbols/bytes + XML tag state.
 struct OnlineByteNeuralPredictor {
     weights: Vec<i32>,
     scores_buf: [i32; RC_ALPHA],
@@ -2168,27 +2277,6 @@ impl ContextMixer4Head {
         }
     }
 
-    #[allow(dead_code)]
-    fn reset(&mut self) {
-        for f in &mut self.order1 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order2 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.order6 {
-            *f = Fenwick258::new();
-        }
-        for f in &mut self.skip512 {
-            *f = Fenwick258::new();
-        }
-        self.mixed_fw = Fenwick258::new();
-        self.scaled_buf = [1u32; RC_ALPHA];
-        self.weights = [32, 32, 32, 32];
-        self.history = [0u8; 520];
-        self.hist_pos = 0;
-    }
-
     #[inline]
     fn prev_byte(&self, back: usize) -> u8 {
         self.history[(self.hist_pos + 520 - back) % 520]
@@ -2295,6 +2383,7 @@ impl ContextMixer4Head {
     }
 }
 
+#[allow(dead_code)]
 struct ContextMixer6Head {
     order0: Fenwick258,
     order1: Vec<Fenwick258>,
@@ -2311,6 +2400,7 @@ struct ContextMixer6Head {
     hist_pos: usize,
 }
 
+#[allow(dead_code)]
 impl ContextMixer6Head {
     fn new() -> Self {
         Self {
@@ -2617,7 +2707,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
+fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer4Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
     for &b in bwt_col {
         mixer.prepare_mixed_fenwick();
@@ -2633,7 +2723,7 @@ fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -
 fn grandmaster_range_decode_bwt(
     payload: &[u8],
     expected_len: usize,
-    mixer: &mut ContextMixer6Head,
+    mixer: &mut ContextMixer4Head,
 ) -> io::Result<Vec<u8>> {
     let mut dec = RangeDecoder64::new(payload)?;
     let mut out = Vec::with_capacity(expected_len);
@@ -2664,21 +2754,37 @@ fn compress_grandmaster_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
-    mixer: &mut ContextMixer6Head,
+    mixer: &mut ContextMixer4Head,
 ) -> CompressedChunk {
-    let t0 = Instant::now();
+    let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    let (reordered, perm) = reorder_pages_in_chunk(raw);
+    let t1 = Instant::now();
+    let (reordered, perm) = reorder_pages_in_chunk_gm(raw);
+    eprintln!("[GM Step 1/4] Reordered pages in {:.2}s", t1.elapsed().as_secs_f64());
+
+    let t2 = Instant::now();
     let folded = apotheosis_fold(&reordered, apotheosis_hdr);
     let folded_len = folded.len();
     drop(reordered);
+    eprintln!(
+        "[GM Step 2/4] Folded to {} bytes in {:.2}s",
+        folded_len,
+        t2.elapsed().as_secs_f64()
+    );
 
+    let t3 = Instant::now();
     let tokens = grandmaster_tokenize(&folded, gm_dict);
     let token_count = tokens.len();
     drop(folded);
+    eprintln!(
+        "[GM Step 3/4] Tokenized to {} tokens in {:.2}s",
+        token_count,
+        t3.elapsed().as_secs_f64()
+    );
 
+    let t4 = Instant::now();
     let mut tok_bytes = Vec::with_capacity(token_count * 2);
     for &t in &tokens {
         tok_bytes.extend_from_slice(&t.to_le_bytes());
@@ -2703,6 +2809,11 @@ fn compress_grandmaster_chunk(
     let rle_byte_len = rle_bytes.len() as u32;
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
+    eprintln!(
+        "[GM Step 4/4] BWT+Encoded to {} bytes in {:.2}s",
+        coded.len(),
+        t4.elapsed().as_secs_f64()
+    );
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
     let mut payload = Vec::with_capacity(17 + perm_bytes + coded.len());
@@ -2728,7 +2839,7 @@ fn compress_grandmaster_chunk(
         folded_len,
         token_count,
         comp_len,
-        t0.elapsed().as_secs_f64()
+        t_total.elapsed().as_secs_f64()
     );
 
     if payload.len() >= raw.len() {
@@ -2753,7 +2864,7 @@ fn decompress_grandmaster_chunk(
     orig_len: usize,
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
-    mixer: &mut ContextMixer6Head,
+    mixer: &mut ContextMixer4Head,
 ) -> io::Result<Vec<u8>> {
     if payload.len() < 9 {
         return Err(io::Error::new(
@@ -4065,7 +4176,7 @@ fn compress_chunk(
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
-    gm_mixer: Option<&mut ContextMixer6Head>,
+    gm_mixer: Option<&mut ContextMixer4Head>,
     chunk_idx: usize,
 ) -> CompressedChunk {
     if grandmaster {
@@ -4238,7 +4349,7 @@ fn decompress_chunk(
     payload: &[u8],
     apotheosis_hdr: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
-    gm_mixer: &mut ContextMixer6Head,
+    gm_mixer: &mut ContextMixer4Head,
 ) -> io::Result<Vec<u8>> {
     let raw = match flags {
         FLAG_STORE => {
@@ -4688,8 +4799,7 @@ fn compress_path(
     let sais_sem = Arc::new(SaisSemaphore::new(max_sais_workers));
 
     if grandmaster {
-        // Sequential deterministic processing for Cross-Chunk State Carry-Over
-        let mut gm_mixer = ContextMixer6Head::new();
+        let mut gm_mixer = ContextMixer4Head::new();
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
         let input_owned = input.to_path_buf();
         let (streamed, chunks_written) = thread::scope(|s| {
@@ -4846,7 +4956,7 @@ struct ChunkStreamDecoder<'a, R: Read> {
     reader: &'a mut R,
     apotheosis_hdr: Option<ApotheosisHeader>,
     gm_dict: Option<GrandmasterDict>,
-    gm_mixer: ContextMixer6Head,
+    gm_mixer: ContextMixer4Head,
     cur_buf: Vec<u8>,
     cur_pos: usize,
     done: bool,
@@ -4932,7 +5042,7 @@ fn decompress_path(input: &Path, output: &Path) -> io::Result<(u64, u8, usize)> 
         reader: &mut reader,
         apotheosis_hdr,
         gm_dict,
-        gm_mixer: ContextMixer6Head::new(),
+        gm_mixer: ContextMixer4Head::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
@@ -4998,7 +5108,7 @@ fn list_archive(input: &Path) -> io::Result<()> {
         reader: &mut reader,
         apotheosis_hdr,
         gm_dict,
-        gm_mixer: ContextMixer6Head::new(),
+        gm_mixer: ContextMixer4Head::new(),
         cur_buf: Vec::new(),
         cur_pos: 0,
         done: false,
