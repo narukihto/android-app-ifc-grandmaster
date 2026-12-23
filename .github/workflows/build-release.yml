@@ -14,7 +14,7 @@ env:
 
 jobs:
   benchmark-enwik9:
-    name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra)
+    name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra Single Thread)
     runs-on: ubuntu-latest
     timeout-minutes: 360
     defaults:
@@ -24,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure 12GB Swap Space to prevent OOM
+      - name: Configure 12GB Swap Space (Safety Net)
         run: |
           sudo swapoff -a || true
           sudo fallocate -l 12G /mnt/swapfile
@@ -47,10 +47,10 @@ jobs:
           unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
           ls -lh /tmp/hutter/enwik9
 
-      - name: Run IFC Grandmaster (--ultra --threads 2) with Live Monitor
+      - name: Run IFC Grandmaster (--ultra --threads 1) with Live Monitor
         run: |
           START_TIME=$(date +%s)
-          nice -n 10 ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 2 --ultra &
+          nice -n 10 ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 1 --ultra &
           PID=$!
           while kill -0 $PID 2>/dev/null; do
             sleep 120
@@ -71,6 +71,13 @@ jobs:
           echo "Hutter Prize Total Score: $TOTAL_SCORE bytes"
           echo "=========================================="
           ls -lh /tmp/hutter/enwik9.ifc
+
+      - name: Upload Compressed enwik9.ifc Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enwik9-compressed-ifc
+          path: /tmp/hutter/enwik9.ifc
+          retention-days: 7
 
       - name: Verify lossless decompression on enwik9
         run: |
