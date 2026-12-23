@@ -602,6 +602,7 @@ fn insert_bounded_freq(freq: &mut HashMap<Vec<u8>, u32>, key: &[u8]) {
 
 fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<GrandmasterDict>> {
     eprintln!("[GM Init] Scanning dictionary...");
+    let _ = io::stderr().flush();
     let t_dict = Instant::now();
     if file_size < 4096 {
         return Ok(None);
@@ -717,6 +718,7 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
         dict.entries.len(),
         t_dict.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
     Ok(Some(dict))
 }
 
@@ -2754,7 +2756,16 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
 
 fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
-    for &b in bwt_col {
+    for (i, &b) in bwt_col.iter().enumerate() {
+        if i > 0 && i % 5_000_000 == 0 {
+            eprintln!(
+                "   -> Encoding progress: {}/{} bytes ({:.1}%)",
+                i,
+                bwt_col.len(),
+                (i as f64 / bwt_col.len() as f64) * 100.0
+            );
+            let _ = io::stderr().flush();
+        }
         mixer.prepare_mixed_fenwick();
         let sym = b as usize;
         enc.encode(mixer.mixed_fw.prefix_sum(sym), mixer.mixed_fw.freqs[sym]);
@@ -2804,6 +2815,7 @@ fn compress_grandmaster_chunk(
     mixer: &mut ContextMixer6Head,
 ) -> CompressedChunk {
     eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
+    let _ = io::stderr().flush();
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
@@ -2816,6 +2828,7 @@ fn compress_grandmaster_chunk(
         page_count,
         t1.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
 
     // الخطوة 2/3: الترميز بالقاموس العالمي (32,768 عبارة) وتحرير reordered فوراً
     let t2 = Instant::now();
@@ -2827,6 +2840,7 @@ fn compress_grandmaster_chunk(
         token_count,
         t2.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
 
     // الخطوة 3/3: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
     let t3 = Instant::now();
@@ -2837,6 +2851,9 @@ fn compress_grandmaster_chunk(
     drop(tokens);
 
     let tok_byte_len = tok_bytes.len() as u32;
+    let t_bwt = Instant::now();
+    eprintln!("[GM Step 3a] Starting BWT on {} bytes...", tok_bytes.len());
+    let _ = io::stderr().flush();
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
         bwt_encode(&tok_bytes)
@@ -2853,6 +2870,11 @@ fn compress_grandmaster_chunk(
     drop(rle);
 
     let rle_byte_len = rle_bytes.len() as u32;
+    eprintln!(
+        "[GM Step 3b] BWT finished in {:.2}s. Starting Neural+Range encoding...",
+        t_bwt.elapsed().as_secs_f64()
+    );
+    let _ = io::stderr().flush();
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
 
@@ -2862,6 +2884,7 @@ fn compress_grandmaster_chunk(
         comp_len,
         t3.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
     let mut payload = Vec::with_capacity(17 + perm_bytes + coded.len());
@@ -2888,6 +2911,7 @@ fn compress_grandmaster_chunk(
         total_payload_len,
         t_total.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
 
     if payload.len() >= raw.len() {
         return CompressedChunk {
