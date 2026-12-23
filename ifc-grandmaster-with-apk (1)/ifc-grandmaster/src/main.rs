@@ -64,6 +64,7 @@ const ESCAPE_BYTE: u8 = 0x1B;
 const GM_DICT_MAX_ENTRIES: usize = 32_768;
 const GM_DICT_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 const GM_FREQ_CAP: usize = 1_500_000;
+const GM_HEADER_SCAN_BYTES: usize = 128 * 1024 * 1024;
 const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
 const GM_TOKEN_MAX_CANDIDATES: usize = 16;
 #[allow(dead_code)]
@@ -77,13 +78,14 @@ const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 // Grandmaster Byte-Aligned Variable-Length Token Constants (100% Lossless)
 const GM_ESC_BYTE: u8 = 0x1E;
 const GM_TIER1_BASE: u8 = 0x80;
-const GM_TIER1_COUNT: usize = 128; // 0x80..=0xFF -> IDs 0..128 (1 byte)
+const GM_TIER1_COUNT: usize = 128;
 const GM_TIER2_BASE: u8 = 0xC0;
-const GM_TIER2_HIGH_SPAN: usize = 63; // 0xC0..=0xFE -> 63 * 256 = 16,128 entries (2 bytes, no escape)
+const GM_TIER2_HIGH_SPAN: usize = 63;
 const GM_TIER2_COUNT: usize = GM_TIER2_HIGH_SPAN * 256;
 const GM_FOLD_TAG_TS: u8 = 0x01;
 const GM_FOLD_TAG_ID: u8 = 0x02;
 const GM_FOLD_MAX_SCAN: usize = 64;
+const GM_LINK_MAX_SCAN: usize = 260;
 
 // Apotheosis Index Limits (RAM-bounded for Android)
 const APOTHEOSIS_MAX_TITLES: usize = 65_536;
@@ -776,9 +778,10 @@ fn is_gm_token_boundary(folded: &[u8], i: usize) -> bool {
 }
 
 // ============================================================================
-// 2. FAST BOUNDED XML/TIMESTAMP FOLD (< 0.3s FOR 32 MiB, 100% REVERSIBLE)
+// 2. FAST BOUNDED XML/TIMESTAMP FOLD (< 0.4s FOR 32 MiB, 100% REVERSIBLE)
 // ============================================================================
 
+#[allow(dead_code)]
 fn gm_fast_fold_xml(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut last_ts: u64 = 0;
@@ -1044,7 +1047,7 @@ fn grandmaster_untokenize(stream: &[u8], dict: Option<&GrandmasterDict>) -> io::
 }
 
 // ============================================================================
-// STAGE 1: APOTHEOSIS HEADER (64K FRONT-CODED TITLES + 16K MORPH VQ-WRT)
+// STAGE 1: APOTHEOSIS HEADER (262K FRONT-CODED TITLES + 262K MORPH VQ-WRT)
 // ============================================================================
 
 #[derive(Clone)]
@@ -1192,6 +1195,158 @@ fn split_morphological_tokens<'a>(tok: &'a [u8], out: &mut Vec<&'a [u8]>) {
     if let Some(s) = suffix_hit {
         out.push(s);
     }
+}
+
+#[inline]
+fn insert_bounded_u32_freq(freq: &mut HashMap<Vec<u8>, u32>, key: &[u8]) {
+    if let Some(c) = freq.get_mut(key) {
+        *c = c.saturating_add(1);
+        return;
+    }
+    if freq.len() >= GM_FREQ_CAP {
+        freq.retain(|_, &mut c| c > 1);
+        if freq.len() >= GM_FREQ_CAP {
+            return;
+        }
+    }
+    freq.insert(key.to_vec(), 1);
+}
+
+fn scan_apotheosis_header_bounded(
+    path: &Path,
+    file_size: u64,
+    max_scan_bytes: usize,
+) -> io::Result<Option<ApotheosisHeader>> {
+    let t_hdr = Instant::now();
+    eprintln!(
+        "[GM Init] Scanning bounded ApotheosisHeader (cap={} MiB)...",
+        max_scan_bytes / (1024 * 1024)
+    );
+    let _ = io::stderr().flush();
+
+    if file_size < 1024 * 1024 {
+        return Ok(None);
+    }
+    let max_titles = APOTHEOSIS_ULTRA_MAX_TITLES;
+    let max_words = APOTHEOSIS_ULTRA_MAX_WORDS;
+
+    let mut reader = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
+    let mut probe = vec![0u8; 64 * 1024];
+    let pn = reader.read(&mut probe)?;
+    if !is_wiki_xml_chunk(&probe[..pn]) {
+        return Ok(None);
+    }
+
+    let mut stream = BufReader::with_capacity(GLOBAL_WIKI_SCAN_BUF, File::open(path)?);
+    let mut title_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
+    let mut word_freq: HashMap<Vec<u8>, u32> = HashMap::with_capacity(65_536);
+    let mut word_simhash: HashMap<Vec<u8>, u64> = HashMap::with_capacity(65_536);
+
+    let mut chunk = vec![0u8; GLOBAL_WIKI_SCAN_BUF];
+    let mut carry: Vec<u8> = Vec::with_capacity(16_384);
+    let mut prev_tok_h = 0u64;
+    let mut scanned = 0usize;
+
+    loop {
+        if scanned >= max_scan_bytes {
+            break;
+        }
+        let to_read = chunk.len().min(max_scan_bytes - scanned);
+        let n = stream.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        scanned += n;
+        carry.extend_from_slice(&chunk[..n]);
+
+        let mut pos = 0usize;
+        while let Some(start) = find_subslice(&carry, b"<title>", pos) {
+            let after = start + 7;
+            if let Some(end) = find_subslice_bounded(&carry, b"</title>", after, 512) {
+                let title = &carry[after..end];
+                if !title.is_empty() && title.len() <= 256 {
+                    insert_bounded_u32_freq(&mut title_freq, title);
+                }
+                pos = end + 8;
+            } else {
+                break;
+            }
+        }
+
+        let mut i = 0usize;
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(3);
+        while i < carry.len() {
+            if carry[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < carry.len() && (carry[i].is_ascii_alphanumeric() || carry[i] == b'-') {
+                    i += 1;
+                }
+                let raw_tok = &carry[start..i];
+                if raw_tok.len() >= 3 && raw_tok.len() <= 32 {
+                    parts.clear();
+                    split_morphological_tokens(raw_tok, &mut parts);
+                    for p in parts.iter() {
+                        let h = fnv1a_64(p);
+                        let ctx = h ^ prev_tok_h.rotate_left(13);
+                        prev_tok_h = h;
+                        let existed = word_freq.contains_key(*p);
+                        insert_bounded_u32_freq(&mut word_freq, p);
+                        if existed || word_freq.len() < GM_FREQ_CAP {
+                            let sh = word_simhash.entry(p.to_vec()).or_insert(0);
+                            *sh ^= ctx;
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if carry.len() > 4096 {
+            let keep = carry.len() - 4096;
+            carry.drain(..keep);
+        }
+    }
+
+    drop(carry);
+    drop(chunk);
+
+    if title_freq.len() < 8 {
+        return Ok(None);
+    }
+
+    title_freq.retain(|_, &mut c| c > 1);
+    let mut ranked_titles: Vec<(Vec<u8>, u32)> = title_freq.into_iter().collect();
+    ranked_titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked_titles.truncate(max_titles);
+    let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
+    titles.sort_unstable();
+    drop(ranked_titles);
+
+    word_freq.retain(|_, &mut c| c > 1);
+    let mut ranked_words: Vec<(u64, u32, Vec<u8>)> = word_freq
+        .into_iter()
+        .map(|(w, c)| {
+            let sh = word_simhash.get(&w).copied().unwrap_or(0);
+            (sh, c, w)
+        })
+        .collect();
+    drop(word_simhash);
+    ranked_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    ranked_words.truncate(max_words);
+    ranked_words.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let morph_vocab: Vec<Vec<u8>> = ranked_words.into_iter().map(|(_, _, w)| w).collect();
+    drop(ranked_words);
+
+    let hdr = ApotheosisHeader::build(titles, morph_vocab);
+    eprintln!(
+        "[GM Init] ApotheosisHeader built ({} titles, {} words) in {:.2}s",
+        hdr.id_to_title.len(),
+        hdr.morph_vocab.len(),
+        t_hdr.elapsed().as_secs_f64()
+    );
+    let _ = io::stderr().flush();
+    Ok(Some(hdr))
 }
 
 fn scan_apotheosis_header(
@@ -1548,12 +1703,13 @@ const FOLD_TAGS: &[(&[u8], u8)] = &[
     (b"</text>", OP_TEXT_CLOSE),
 ];
 
-fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
+fn apotheosis_fold_fast(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut last_ts = 0u64;
     let mut pos = 0usize;
+    let n = input.len();
 
-    while pos < input.len() {
+    while pos < n {
         let mut tag_hit = None;
         for &(tag, op) in FOLD_TAGS {
             if input[pos..].starts_with(tag) {
@@ -1567,7 +1723,12 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             pos += tag.len();
 
             if op == OP_TS_OPEN {
-                if let Some(end_ts) = find_subslice(input, b"</timestamp>", pos) {
+                let scan_slice = &input[pos..n.min(pos + GM_FOLD_MAX_SCAN)];
+                if let Some(end_rel) = scan_slice
+                    .windows(b"</timestamp>".len())
+                    .position(|w| w == b"</timestamp>")
+                {
+                    let end_ts = pos + end_rel;
                     let ts_slice = &input[pos..end_ts];
                     if let Some(epoch) = parse_iso_timestamp_epoch(ts_slice) {
                         if format_iso_timestamp_epoch(epoch).as_slice() == ts_slice {
@@ -1587,8 +1748,11 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
 
         if let Some(hdr) = header {
             if input[pos..].starts_with(b"[[") {
-                if let Some(end_link) = find_subslice(input, b"]]", pos + 2) {
-                    let inner = &input[pos + 2..end_link];
+                let link_start = pos + 2;
+                let scan_slice = &input[link_start..n.min(link_start + GM_LINK_MAX_SCAN)];
+                if let Some(end_rel) = scan_slice.windows(2).position(|w| w == b"]]") {
+                    let end_link = link_start + end_rel;
+                    let inner = &input[link_start..end_link];
                     if inner.len() <= 256 && !inner.contains(&b'\n') && !inner.contains(&b'|') {
                         if let Some(&aid) = hdr.title_to_id.get(inner) {
                             out.push(ESCAPE_BYTE);
@@ -1617,10 +1781,10 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
             continue;
         }
 
-        if pos + 4 <= input.len()
+        if pos + 4 <= n
             && input[pos..pos + 4].iter().all(|b| b.is_ascii_digit())
             && (pos == 0 || !input[pos - 1].is_ascii_alphanumeric())
-            && (pos + 4 == input.len() || !input[pos + 4].is_ascii_alphanumeric())
+            && (pos + 4 == n || !input[pos + 4].is_ascii_alphanumeric())
         {
             if let Ok(s) = std::str::from_utf8(&input[pos..pos + 4]) {
                 if let Ok(y) = s.parse::<u16>() {
@@ -1646,6 +1810,10 @@ fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
     }
 
     out
+}
+
+fn apotheosis_fold(input: &[u8], header: Option<&ApotheosisHeader>) -> Vec<u8> {
+    apotheosis_fold_fast(input, header)
 }
 
 fn apotheosis_unfold(input: &[u8], header: Option<&ApotheosisHeader>) -> io::Result<Vec<u8>> {
@@ -2212,130 +2380,6 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MTF length mismatch",
-        ));
-    }
-    Ok(out)
-}
-
-#[allow(dead_code)]
-fn wfc_rle0_encode(input: &[u8]) -> Vec<u16> {
-    let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
-    let mut weight: [u32; 256] = [0; 256];
-    let mut out = Vec::with_capacity(input.len() / 2 + 16);
-    let mut zero_run = 0usize;
-    let flush = |run: &mut usize, dst: &mut Vec<u16>| {
-        let mut r = *run;
-        while r > 0 {
-            if (r & 1) == 1 {
-                dst.push(0);
-                r = (r - 1) >> 1;
-            } else {
-                dst.push(1);
-                r = (r - 2) >> 1;
-            }
-        }
-        *run = 0;
-    };
-
-    for (pos, &b) in input.iter().enumerate() {
-        if pos > 0 && (pos & 0x3FF) == 0 {
-            for w in &mut weight {
-                *w >>= 1;
-            }
-        }
-        let idx = order.iter().position(|&x| x == b).unwrap();
-        if idx == 0 {
-            zero_run += 1;
-        } else {
-            if zero_run > 0 {
-                flush(&mut zero_run, &mut out);
-            }
-            out.push((idx as u16) + 1);
-        }
-        weight[b as usize] = weight[b as usize].saturating_add(16);
-        let mut cur = idx;
-        while cur > 0 {
-            let prev_sym = order[cur - 1] as usize;
-            if weight[b as usize] >= weight[prev_sym] {
-                order.swap(cur, cur - 1);
-                cur -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    if zero_run > 0 {
-        flush(&mut zero_run, &mut out);
-    }
-    out
-}
-
-#[allow(dead_code)]
-fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> {
-    let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
-    let mut weight: [u32; 256] = [0; 256];
-    let mut out = Vec::with_capacity(expected_len);
-    let mut i = 0usize;
-    let mut pos = 0usize;
-
-    let emit_one = |order: &mut [u8; 256],
-                    weight: &mut [u32; 256],
-                    pos: &mut usize,
-                    idx: usize,
-                    dst: &mut Vec<u8>| {
-        if *pos > 0 && (*pos & 0x3FF) == 0 {
-            for w in weight.iter_mut() {
-                *w >>= 1;
-            }
-        }
-        let b = order[idx];
-        dst.push(b);
-        weight[b as usize] = weight[b as usize].saturating_add(16);
-        let mut cur = idx;
-        while cur > 0 {
-            let prev_sym = order[cur - 1] as usize;
-            if weight[b as usize] >= weight[prev_sym] {
-                order.swap(cur, cur - 1);
-                cur -= 1;
-            } else {
-                break;
-            }
-        }
-        *pos += 1;
-    };
-
-    while i < symbols.len() {
-        let s = symbols[i];
-        if s == 0 || s == 1 {
-            let (mut run, mut p) = (0usize, 1usize);
-            while i < symbols.len() && (symbols[i] == 0 || symbols[i] == 1) {
-                run = run
-                    .checked_add(if symbols[i] == 0 { p } else { p * 2 })
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WFC RLE0 overflow"))?;
-                p = p.saturating_mul(2);
-                i += 1;
-            }
-            if out.len() + run > expected_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WFC RLE0 overrun",
-                ));
-            }
-            for _ in 0..run {
-                emit_one(&mut order, &mut weight, &mut pos, 0, &mut out);
-            }
-        } else if (2..=256).contains(&s) {
-            let idx = (s - 1) as usize;
-            emit_one(&mut order, &mut weight, &mut pos, idx, &mut out);
-            i += 1;
-        } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Bad WFC symbol"));
-        }
-    }
-    if out.len() != expected_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WFC length mismatch",
         ));
     }
     Ok(out)
@@ -2984,8 +3028,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
-#[allow(dead_code)]
-fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
+fn grandmaster_range_encode_6head(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
     for (i, &b) in bwt_col.iter().enumerate() {
         if i > 0 && i % 5_000_000 == 0 {
@@ -3010,7 +3053,7 @@ fn grandmaster_range_encode_bwt(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -
     enc.finish()
 }
 
-fn grandmaster_range_decode_bwt(
+fn grandmaster_range_decode_6head(
     payload: &[u8],
     expected_len: usize,
     mixer: &mut ContextMixer6Head,
@@ -3041,55 +3084,69 @@ fn grandmaster_range_decode_bwt(
 fn compress_grandmaster_chunk(
     chunk_idx: usize,
     raw: &[u8],
-    _gm_dict: Option<&GrandmasterDict>,
+    header: Option<&ApotheosisHeader>,
     sais_sem: &SaisSemaphore,
     mixer: &mut ContextMixer6Head,
 ) -> CompressedChunk {
-    eprintln!("[GM Chunk {}] Starting chunk of {} bytes...", chunk_idx, raw.len());
+    eprintln!(
+        "[GM Chunk {}] Starting chunk of {} bytes...",
+        chunk_idx,
+        raw.len()
+    );
     let _ = io::stderr().flush();
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // 1. إعادة تفعيل ترتيب الصفحات السريع (SimHash) + حفظ جدول perm
+    // 1. إعادة ترتيب الصفحات السريع (0.34s zero-copy SimHash)
     let t_reorder = Instant::now();
-    eprintln!("[GM Step 1/3] Reordering pages (zero-copy SimHash)...");
+    eprintln!("[GM Step 1/5] Reordering pages (zero-copy SimHash)...");
     let _ = io::stderr().flush();
     let (reordered, perm, page_count) = reorder_pages_in_chunk_zero_copy(raw);
     eprintln!(
-        "[GM Step 1/3] Reordered {} pages (perm={}) in {:.2}s",
+        "[GM Step 1/5] Reordered {} pages (perm={}) in {:.2}s",
         page_count,
         perm.as_ref().map(|p| p.len()).unwrap_or(0),
         t_reorder.elapsed().as_secs_f64()
     );
     let _ = io::stderr().flush();
 
-    // 2. الطي السريع للوسوم والتواريخ فقط (بدون grandmaster_tokenize)
+    // 2. الطي السريع للوسوم والتواريخ وروابط [[...]] عبر title_to_id
     let t_fold = Instant::now();
-    eprintln!("[GM Step 2/3] Folding XML/timestamps (gm_fast_fold_xml)...");
+    eprintln!("[GM Step 2/5] Folding XML/timestamps/links (apotheosis_fold_fast)...");
     let _ = io::stderr().flush();
-    let folded = gm_fast_fold_xml(&reordered);
+    let folded = apotheosis_fold_fast(&reordered, header);
     drop(reordered);
-    let folded_len = folded.len() as u32;
     eprintln!(
-        "[GM Step 2/3] Folded to {} bytes in {:.2}s",
-        folded_len,
+        "[GM Step 2/5] Folded to {} bytes in {:.2}s",
+        folded.len(),
         t_fold.elapsed().as_secs_f64()
     );
     let _ = io::stderr().flush();
 
-    // 3. BWT -> mtf_rle0_encode -> apotheosis_range_encode_bwt
-    let t_bwt = Instant::now();
+    // 3. بوابة التوقع الثلاثي للكلمات (TOP1/TOP2)
+    let t_gate = Instant::now();
+    eprintln!("[GM Step 3/5] Applying trigram gate...");
+    let _ = io::stderr().flush();
+    let gated = apply_trigram_gate(&folded, header);
+    drop(folded);
+    let gated_len = gated.len() as u32;
     eprintln!(
-        "[GM Step 3/3] BWT -> MTF/RLE0 -> apotheosis_range_encode_bwt on {} bytes...",
-        folded.len()
+        "[GM Step 3/5] Gated to {} bytes in {:.2}s",
+        gated_len,
+        t_gate.elapsed().as_secs_f64()
     );
+    let _ = io::stderr().flush();
+
+    // 4. BWT -> MTF/RLE0
+    let t_bwt = Instant::now();
+    eprintln!("[GM Step 4/5] BWT -> MTF/RLE0 on {} bytes...", gated.len());
     let _ = io::stderr().flush();
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
-        bwt_encode(&folded)
+        bwt_encode(&gated)
     };
-    drop(folded);
+    drop(gated);
 
     let rle = mtf_rle0_encode(&bwt_col);
     drop(bwt_col);
@@ -3098,25 +3155,33 @@ fn compress_grandmaster_chunk(
         rle_bytes.extend_from_slice(&s.to_le_bytes());
     }
     drop(rle);
+    eprintln!(
+        "[GM Step 4/5] RLE0 bytes={} in {:.2}s",
+        rle_bytes.len(),
+        t_bwt.elapsed().as_secs_f64()
+    );
+    let _ = io::stderr().flush();
 
+    // 5. ContextMixer6Head (مع Neural + APM وحالة مستمرة)
+    let t_rc = Instant::now();
+    eprintln!("[GM Step 5/5] ContextMixer6Head range encoding...");
+    let _ = io::stderr().flush();
     let rle_byte_len = rle_bytes.len() as u32;
-    let coded = apotheosis_range_encode_bwt(&rle_bytes);
+    let coded = grandmaster_range_encode_6head(&rle_bytes, mixer);
     drop(rle_bytes);
-    let _ = mixer;
-
     let comp_len = coded.len();
     eprintln!(
-        "[GM Step 3/3] Coded {} bytes in {:.2}s",
+        "[GM Step 5/5] Coded {} bytes in {:.2}s",
         comp_len,
-        t_bwt.elapsed().as_secs_f64()
+        t_rc.elapsed().as_secs_f64()
     );
     let _ = io::stderr().flush();
 
     let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
     let mut payload = Vec::with_capacity(18 + perm_bytes + coded.len());
-    payload.push(3u8); // version 3: reorder_pages_in_chunk_zero_copy + gm_fast_fold_xml + BWT/MTF/RLE0/apotheosis_range_encode_bwt
+    payload.push(4u8); // version 4: full APOTHEOSIS + fast fold + trigram gate + BWT + MTF/RLE0 + ContextMixer6Head
     payload.push(if perm.is_some() { 1u8 } else { 0u8 });
-    payload.extend_from_slice(&folded_len.to_le_bytes());
+    payload.extend_from_slice(&gated_len.to_le_bytes());
     payload.extend_from_slice(&primary_idx.to_le_bytes());
     if let Some(ref p) = perm {
         payload.extend_from_slice(&(p.len() as u32).to_le_bytes());
@@ -3131,10 +3196,10 @@ fn compress_grandmaster_chunk(
     drop(coded);
 
     eprintln!(
-        "[GM Chunk {}] raw={}B -> folded={}B -> payload={}B ({:.2} MB, {:.2}s)",
+        "[GM Chunk {}] raw={}B -> gated={}B -> payload={}B ({:.2} MB, {:.2}s)",
         chunk_idx,
         raw.len(),
-        folded_len,
+        gated_len,
         total_payload_len,
         (total_payload_len as f64) / (1024.0 * 1024.0),
         t_total.elapsed().as_secs_f64()
@@ -3161,10 +3226,11 @@ fn compress_grandmaster_chunk(
 fn decompress_grandmaster_chunk(
     payload: &[u8],
     orig_len: usize,
+    header: Option<&ApotheosisHeader>,
     gm_dict: Option<&GrandmasterDict>,
     mixer: &mut ContextMixer6Head,
 ) -> io::Result<Vec<u8>> {
-    if payload.len() < 13 {
+    if payload.len() < 10 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Short GRANDMASTER hdr",
@@ -3172,13 +3238,106 @@ fn decompress_grandmaster_chunk(
     }
     let version = payload[0];
 
-    if version == 3 {
-        if payload.len() < 10 {
+    if version == 4 {
+        let has_perm = payload[1] != 0;
+        let gated_len =
+            u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]) as usize;
+        let primary_idx = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
+        let mut off = 10usize;
+
+        let perm = if has_perm {
+            if off + 4 > payload.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm len"));
+            }
+            let plen = u32::from_le_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]) as usize;
+            off += 4;
+            if off + plen * 2 > payload.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Short perm table",
+                ));
+            }
+            let mut p = Vec::with_capacity(plen);
+            for _ in 0..plen {
+                p.push(u16::from_le_bytes([payload[off], payload[off + 1]]));
+                off += 2;
+            }
+            Some(p)
+        } else {
+            None
+        };
+
+        if off + 8 > payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Short GRANDMASTER v3 hdr",
+                "Short GRANDMASTER v4 lengths",
             ));
         }
+        let rle_byte_len = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
+        let coded_len = u32::from_le_bytes([
+            payload[off + 4],
+            payload[off + 5],
+            payload[off + 6],
+            payload[off + 7],
+        ]) as usize;
+        off += 8;
+
+        if off + coded_len > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated GRANDMASTER v4 payload",
+            ));
+        }
+        if (rle_byte_len & 1) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Odd GM RLE byte length",
+            ));
+        }
+
+        let mut rle_bytes =
+            grandmaster_range_decode_6head(&payload[off..off + coded_len], rle_byte_len, mixer)?;
+        rle_bytes.truncate(rle_byte_len);
+        let rle: Vec<u16> = rle_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        drop(rle_bytes);
+        let bwt_col = mtf_rle0_decode(&rle, gated_len)?;
+        drop(rle);
+        let gated = bwt_decode(&bwt_col, primary_idx)?;
+        drop(bwt_col);
+
+        let folded = revert_trigram_gate(&gated, header)?;
+        drop(gated);
+        let reordered = apotheosis_unfold(&folded, header)?;
+        drop(folded);
+        let restored = if let Some(p) = perm {
+            restore_pages_order(&reordered, &p)?
+        } else {
+            reordered
+        };
+
+        if restored.len() != orig_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GRANDMASTER length mismatch",
+            ));
+        }
+        return Ok(restored);
+    }
+
+    if version == 3 {
         let has_perm = payload[1] != 0;
         let folded_len =
             u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]) as usize;
@@ -3238,14 +3397,6 @@ fn decompress_grandmaster_chunk(
                 "Truncated GRANDMASTER v3 payload",
             ));
         }
-        if (rle_byte_len & 1) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Odd GM RLE byte length",
-            ));
-        }
-
-        // apotheosis_range_decode_bwt <- mtf_rle0_decode <- bwt_decode
         let mut rle_bytes =
             apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
         rle_bytes.truncate(rle_byte_len);
@@ -3258,8 +3409,6 @@ fn decompress_grandmaster_chunk(
         drop(rle);
         let folded = bwt_decode(&bwt_col, primary_idx)?;
         drop(bwt_col);
-
-        // gm_fast_unfold_xml <- restore_pages_order
         let reordered = gm_fast_unfold_xml(&folded)?;
         drop(folded);
         let restored = if let Some(p) = perm {
@@ -3267,7 +3416,6 @@ fn decompress_grandmaster_chunk(
         } else {
             reordered
         };
-
         if restored.len() != orig_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -3277,11 +3425,16 @@ fn decompress_grandmaster_chunk(
         return Ok(restored);
     }
 
-    // توافق خلفي مع الصيغ السابقة (version 0/1/2)
+    // توافق خلفي مع v0/v1/v2
+    if payload.len() < 13 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Short GRANDMASTER legacy hdr",
+        ));
+    }
     let tok_byte_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
     let primary_idx = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let mut off = 9usize;
-
     if version == 1 {
         if off + 4 > payload.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Short perm len"));
@@ -3292,23 +3445,9 @@ fn decompress_grandmaster_chunk(
             payload[off + 2],
             payload[off + 3],
         ]) as usize;
-        off += 4;
-        if off + plen * 2 > payload.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Short perm table",
-            ));
-        }
-        off += plen * 2;
+        off += 4 + plen * 2;
     }
-
     let rle_byte_len = if version == 2 {
-        if off + 4 > payload.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Short GRANDMASTER RLE len",
-            ));
-        }
         let v = u32::from_le_bytes([
             payload[off],
             payload[off + 1],
@@ -3320,13 +3459,6 @@ fn decompress_grandmaster_chunk(
     } else {
         0
     };
-
-    if off + 4 > payload.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Short GRANDMASTER coded len",
-        ));
-    }
     let coded_len = u32::from_le_bytes([
         payload[off],
         payload[off + 1],
@@ -3334,21 +3466,13 @@ fn decompress_grandmaster_chunk(
         payload[off + 3],
     ]) as usize;
     off += 4;
-
     if off + coded_len > payload.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Truncated GRANDMASTER payload",
         ));
     }
-
     let tok_bytes = if version == 2 {
-        if (rle_byte_len & 1) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Odd GM RLE byte length",
-            ));
-        }
         let mut rle_bytes =
             apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
         rle_bytes.truncate(rle_byte_len);
@@ -3364,19 +3488,16 @@ fn decompress_grandmaster_chunk(
         decoded
     } else {
         let mut bwt_col =
-            grandmaster_range_decode_bwt(&payload[off..off + coded_len], tok_byte_len, mixer)?;
+            grandmaster_range_decode_6head(&payload[off..off + coded_len], tok_byte_len, mixer)?;
         bwt_col.truncate(tok_byte_len);
         let decoded = bwt_decode(&bwt_col, primary_idx)?;
         drop(bwt_col);
         decoded
     };
-
     let folded = grandmaster_untokenize(&tok_bytes, gm_dict)?;
     drop(tok_bytes);
-
     let restored = gm_fast_unfold_xml(&folded)?;
     drop(folded);
-
     if restored.len() != orig_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -4680,14 +4801,14 @@ fn compress_chunk(
     grandmaster: bool,
     global_wiki: Option<&GlobalWikiIndex>,
     apotheosis_hdr: Option<&ApotheosisHeader>,
-    gm_dict: Option<&GrandmasterDict>,
+    _gm_dict: Option<&GrandmasterDict>,
     sais_sem: &SaisSemaphore,
     gm_mixer: Option<&mut ContextMixer6Head>,
     chunk_idx: usize,
 ) -> CompressedChunk {
     if grandmaster {
         let m = gm_mixer.expect("grandmaster mixer required");
-        return compress_grandmaster_chunk(chunk_idx, raw, gm_dict, sais_sem, m);
+        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, sais_sem, m);
     }
 
     let orig_len = raw.len() as u32;
@@ -4867,8 +4988,10 @@ fn decompress_chunk(
             }
             payload.to_vec()
         }
-        FLAG_GRANDMASTER => decompress_grandmaster_chunk(payload, orig_len, gm_dict, gm_mixer)
-            .map_err(|e| corrupt_err("GRANDMASTER", e))?,
+        FLAG_GRANDMASTER => {
+            decompress_grandmaster_chunk(payload, orig_len, apotheosis_hdr, gm_dict, gm_mixer)
+                .map_err(|e| corrupt_err("GRANDMASTER", e))?
+        }
         FLAG_APOTHEOSIS => decompress_apotheosis_chunk(payload, orig_len, apotheosis_hdr)
             .map_err(|e| corrupt_err("APOTHEOSIS", e))?,
         FLAG_OMEGA_MAX => decompress_omega_max_chunk(payload, orig_len)
@@ -5244,16 +5367,14 @@ fn compress_path(
         (MODE_SINGLE_FILE, None, meta.len())
     };
 
-    let apotheosis_hdr = if !grandmaster && mode == MODE_SINGLE_FILE {
+    let apotheosis_hdr = if grandmaster && mode == MODE_SINGLE_FILE {
+        scan_apotheosis_header_bounded(input, expected_total, GM_HEADER_SCAN_BYTES)?
+    } else if !grandmaster && mode == MODE_SINGLE_FILE {
         scan_apotheosis_header(input, expected_total, ultra)?
     } else {
         None
     };
-    let gm_dict = if grandmaster && mode == MODE_SINGLE_FILE {
-        scan_grandmaster_dict(input, expected_total)?
-    } else {
-        None
-    };
+    let gm_dict: Option<GrandmasterDict> = None;
     let global_wiki: Option<GlobalWikiIndex> = None;
 
     let chunk_cap = if grandmaster {
@@ -5280,18 +5401,12 @@ fn compress_path(
     out_file.write_all(&expected_total.to_le_bytes())?;
     let mut comp_total = 13u64;
 
-    if grandmaster {
-        if let Some(ref gd) = gm_dict {
-            let gd_bytes = gd.serialize();
-            out_file.write_all(&(gd_bytes.len() as u64).to_le_bytes())?;
-            out_file.write_all(&gd_bytes)?;
-            comp_total += 8 + gd_bytes.len() as u64;
-        }
-    } else if let Some(ref ah) = apotheosis_hdr {
+    if let Some(ref ah) = apotheosis_hdr {
         let ah_bytes = ah.serialize();
         out_file.write_all(&(ah_bytes.len() as u64).to_le_bytes())?;
         out_file.write_all(&ah_bytes)?;
         comp_total += 8 + ah_bytes.len() as u64;
+        drop(ah_bytes);
     }
 
     let max_sais_workers = if grandmaster {
@@ -5307,6 +5422,7 @@ fn compress_path(
         let mut gm_mixer = ContextMixer6Head::new();
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
         let input_owned = input.to_path_buf();
+        let hdr_ref = apotheosis_hdr.as_ref();
         let (streamed, chunks_written) = thread::scope(|s| {
             let prod = s.spawn(|| {
                 stream_input_into_chunks(
@@ -5319,13 +5435,7 @@ fn compress_path(
             });
             let mut count = 0usize;
             while let Ok((seq, raw)) = job_rx.recv() {
-                let c = compress_grandmaster_chunk(
-                    seq,
-                    &raw,
-                    gm_dict.as_ref(),
-                    &sais_sem,
-                    &mut gm_mixer,
-                );
+                let c = compress_grandmaster_chunk(seq, &raw, hdr_ref, &sais_sem, &mut gm_mixer);
                 drop(raw);
                 out_file.write_all(&[c.flags])?;
                 out_file.write_all(&c.orig_len.to_le_bytes())?;
@@ -5433,7 +5543,14 @@ fn read_archive_header<R: Read>(
     let expected_total = u64::from_le_bytes(total_b);
 
     let mut gm_dict: Option<GrandmasterDict> = None;
-    let apotheosis_hdr = if has_grandmaster {
+    let apotheosis_hdr = if has_apotheosis {
+        let mut len_b = [0u8; 8];
+        reader.read_exact(&mut len_b)?;
+        let ah_len = u64::from_le_bytes(len_b) as usize;
+        let mut ah_bytes = vec![0u8; ah_len];
+        reader.read_exact(&mut ah_bytes)?;
+        Some(ApotheosisHeader::deserialize(&ah_bytes)?)
+    } else if has_grandmaster {
         let mut len_b = [0u8; 8];
         reader.read_exact(&mut len_b)?;
         let gd_len = u64::from_le_bytes(len_b) as usize;
@@ -5441,13 +5558,6 @@ fn read_archive_header<R: Read>(
         reader.read_exact(&mut gd_bytes)?;
         gm_dict = Some(GrandmasterDict::deserialize(&gd_bytes)?);
         None
-    } else if has_apotheosis {
-        let mut len_b = [0u8; 8];
-        reader.read_exact(&mut len_b)?;
-        let ah_len = u64::from_le_bytes(len_b) as usize;
-        let mut ah_bytes = vec![0u8; ah_len];
-        reader.read_exact(&mut ah_bytes)?;
-        Some(ApotheosisHeader::deserialize(&ah_bytes)?)
     } else if has_global_wiki {
         let mut len_b = [0u8; 8];
         reader.read_exact(&mut len_b)?;
