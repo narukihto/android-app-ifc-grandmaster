@@ -641,6 +641,7 @@ fn insert_bounded_freq(freq: &mut HashMap<Vec<u8>, u32>, key: &[u8]) {
     freq.insert(key.to_vec(), 1);
 }
 
+#[allow(dead_code)]
 fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<GrandmasterDict>> {
     eprintln!("[GM Init] Scanning dictionary...");
     let _ = io::stderr().flush();
@@ -1315,13 +1316,14 @@ fn scan_apotheosis_header_bounded(
         return Ok(None);
     }
 
-    title_freq.retain(|_, &mut c| c > 1);
+    // تم إزالة retain(|_, &mut c| c > 1) عن title_freq للاحتفاظ بجميع العناوين المستخرجة
     let mut ranked_titles: Vec<(Vec<u8>, u32)> = title_freq.into_iter().collect();
     ranked_titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked_titles.truncate(max_titles);
     let mut titles: Vec<Vec<u8>> = ranked_titles.into_iter().map(|(t, _)| t).collect();
     titles.sort_unstable();
 
+    // الإبقاء على التقليم على word_freq فقط
     word_freq.retain(|_, &mut c| c > 1);
     let mut ranked_words: Vec<(u64, u32, Vec<u8>)> = word_freq
         .into_iter()
@@ -2697,6 +2699,7 @@ impl ContextMixer4Head {
     }
 }
 
+#[allow(dead_code)]
 struct ContextMixer6Head {
     order0: Fenwick258,
     order1: Vec<Fenwick258>,
@@ -2713,6 +2716,7 @@ struct ContextMixer6Head {
     hist_pos: usize,
 }
 
+#[allow(dead_code)]
 impl ContextMixer6Head {
     fn new() -> Self {
         Self {
@@ -3026,6 +3030,7 @@ fn apotheosis_range_decode_bwt(payload: &[u8], expected_len: usize) -> io::Resul
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn grandmaster_range_encode_6head(bwt_col: &[u8], mixer: &mut ContextMixer6Head) -> Vec<u8> {
     let mut enc = RangeEncoder64::new();
     for (i, &b) in bwt_col.iter().enumerate() {
@@ -3051,6 +3056,7 @@ fn grandmaster_range_encode_6head(bwt_col: &[u8], mixer: &mut ContextMixer6Head)
     enc.finish()
 }
 
+#[allow(dead_code)]
 fn grandmaster_range_decode_6head(
     payload: &[u8],
     expected_len: usize,
@@ -3084,7 +3090,7 @@ fn compress_grandmaster_chunk(
     raw: &[u8],
     header: Option<&ApotheosisHeader>,
     sais_sem: &SaisSemaphore,
-    mixer: &mut ContextMixer6Head,
+    _mixer: Option<&mut ContextMixer6Head>,
 ) -> CompressedChunk {
     eprintln!(
         "[GM Chunk {}] Starting chunk of {} bytes...",
@@ -3096,25 +3102,14 @@ fn compress_grandmaster_chunk(
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // 1. إعادة ترتيب الصفحات السريع (0.34s zero-copy SimHash)
-    let t_reorder = Instant::now();
-    eprintln!("[GM Step 1/5] Reordering pages (zero-copy SimHash)...");
-    let _ = io::stderr().flush();
-    let (reordered, perm, page_count) = reorder_pages_in_chunk_zero_copy(raw);
-    eprintln!(
-        "[GM Step 1/5] Reordered {} pages (perm={}) in {:.2}s",
-        page_count,
-        perm.as_ref().map(|p| p.len()).unwrap_or(0),
-        t_reorder.elapsed().as_secs_f64()
-    );
-    let _ = io::stderr().flush();
+    // 1. إلغاء إعادة ترتيب الصفحات البطيئة في --grandmaster وتمرير raw مباشرة مع perm = None
+    let perm: Option<Vec<u16>> = None;
 
     // 2. الطي السريع للوسوم والتواريخ وروابط [[...]] عبر title_to_id
     let t_fold = Instant::now();
     eprintln!("[GM Step 2/5] Folding XML/timestamps/links (apotheosis_fold_fast)...");
     let _ = io::stderr().flush();
-    let folded = apotheosis_fold_fast(&reordered, header);
-    drop(reordered);
+    let folded = apotheosis_fold_fast(raw, header);
     eprintln!(
         "[GM Step 2/5] Folded to {} bytes in {:.2}s",
         folded.len(),
@@ -3160,12 +3155,12 @@ fn compress_grandmaster_chunk(
     );
     let _ = io::stderr().flush();
 
-    // 5. ContextMixer6Head (مع Neural + APM وحالة مستمرة)
+    // 5. ترميز المدى عبر apotheosis_range_encode_bwt الأصلي
     let t_rc = Instant::now();
-    eprintln!("[GM Step 5/5] ContextMixer6Head range encoding...");
+    eprintln!("[GM Step 5/5] apotheosis_range_encode_bwt encoding...");
     let _ = io::stderr().flush();
     let rle_byte_len = rle_bytes.len() as u32;
-    let coded = grandmaster_range_encode_6head(&rle_bytes, mixer);
+    let coded = apotheosis_range_encode_bwt(&rle_bytes);
     drop(rle_bytes);
     let comp_len = coded.len();
     eprintln!(
@@ -3175,18 +3170,11 @@ fn compress_grandmaster_chunk(
     );
     let _ = io::stderr().flush();
 
-    let perm_bytes = perm.as_ref().map(|p| 4 + p.len() * 2).unwrap_or(0);
-    let mut payload = Vec::with_capacity(18 + perm_bytes + coded.len());
-    payload.push(4u8); // version 4: full APOTHEOSIS + fast fold + trigram gate + BWT + MTF/RLE0 + ContextMixer6Head
-    payload.push(if perm.is_some() { 1u8 } else { 0u8 });
+    let mut payload = Vec::with_capacity(18 + coded.len());
+    payload.push(4u8); // version 4: perm=None + fast fold + trigram gate + BWT + MTF/RLE0 + apotheosis_range_encode_bwt
+    payload.push(0u8); // has_perm = 0 (perm = None)
     payload.extend_from_slice(&gated_len.to_le_bytes());
     payload.extend_from_slice(&primary_idx.to_le_bytes());
-    if let Some(ref p) = perm {
-        payload.extend_from_slice(&(p.len() as u32).to_le_bytes());
-        for idx in p {
-            payload.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
     payload.extend_from_slice(&rle_byte_len.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
@@ -3304,7 +3292,7 @@ fn decompress_grandmaster_chunk(
         }
 
         let mut rle_bytes =
-            grandmaster_range_decode_6head(&payload[off..off + coded_len], rle_byte_len, mixer)?;
+            apotheosis_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len)?;
         rle_bytes.truncate(rle_byte_len);
         let rle: Vec<u16> = rle_bytes
             .chunks_exact(2)
@@ -4805,8 +4793,7 @@ fn compress_chunk(
     chunk_idx: usize,
 ) -> CompressedChunk {
     if grandmaster {
-        let m = gm_mixer.expect("grandmaster mixer required");
-        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, sais_sem, m);
+        return compress_grandmaster_chunk(chunk_idx, raw, apotheosis_hdr, sais_sem, gm_mixer);
     }
 
     let orig_len = raw.len() as u32;
@@ -5417,7 +5404,6 @@ fn compress_path(
     let sais_sem = Arc::new(SaisSemaphore::new(max_sais_workers));
 
     if grandmaster {
-        let mut gm_mixer = ContextMixer6Head::new();
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(1);
         let input_owned = input.to_path_buf();
         let hdr_ref = apotheosis_hdr.as_ref();
@@ -5433,7 +5419,7 @@ fn compress_path(
             });
             let mut count = 0usize;
             while let Ok((seq, raw)) = job_rx.recv() {
-                let c = compress_grandmaster_chunk(seq, &raw, hdr_ref, &sais_sem, &mut gm_mixer);
+                let c = compress_grandmaster_chunk(seq, &raw, hdr_ref, &sais_sem, None);
                 drop(raw);
                 out_file.write_all(&[c.flags])?;
                 out_file.write_all(&c.orig_len.to_le_bytes())?;
@@ -5446,7 +5432,6 @@ fn compress_path(
             }
             Ok::<_, io::Error>((prod.join().unwrap()?, count))
         })?;
-        drop(gm_mixer);
         out_file.write_all(&[EOS_MARKER])?;
         out_file.flush()?;
         return Ok((streamed, comp_total + 1, mode, chunks_written));
