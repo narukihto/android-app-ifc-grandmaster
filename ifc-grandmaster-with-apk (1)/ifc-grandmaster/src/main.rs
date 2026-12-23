@@ -66,6 +66,7 @@ const GM_DICT_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 const GM_FREQ_CAP: usize = 1_500_000;
 const GM_NEURAL_WEIGHTS_LEN: usize = 65_536;
 const GM_TOKEN_MAX_CANDIDATES: usize = 16;
+#[allow(dead_code)]
 const GM_SIMHASH_WINDOW: usize = 1024;
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.65;
 const ULTRA_HIGH_ENTROPY_THRESHOLD: f64 = 7.95;
@@ -443,9 +444,7 @@ impl<'a> Drop for SaisPermit<'a> {
 #[derive(Clone)]
 struct GrandmasterDict {
     entries: Arc<Vec<Vec<u8>>>,
-    /// Primary 4-byte prefix index capped at GM_TOKEN_MAX_CANDIDATES longest-first.
     prefix4_index: Arc<HashMap<u32, Vec<u16>>>,
-    /// Compact fallback index for 2-3 byte entries capped at GM_TOKEN_MAX_CANDIDATES.
     short_index: Arc<HashMap<u32, Vec<u16>>>,
 }
 
@@ -722,9 +721,6 @@ fn is_gm_token_boundary(folded: &[u8], i: usize) -> bool {
     prev.is_ascii_whitespace() || prev.is_ascii_punctuation()
 }
 
-/// Zero-Escape tokenization returning Vec<u16>:
-/// - 0..=255 represent raw bytes directly (no escape byte tax).
-/// - 256..=33023 represent up to 32,768 multi-word phrases/words from GrandmasterDict.
 fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u16> {
     let mut out = Vec::with_capacity(folded.len());
     let mut i = 0usize;
@@ -1122,8 +1118,21 @@ fn is_wiki_xml_chunk(data: &[u8]) -> bool {
 // STAGE 2: TOPIC-CLUSTERED ARTICLE REORDERING + LOSSLESS FOLDING
 // ============================================================================
 
+#[derive(Clone, Copy)]
+struct PageSpan {
+    orig_idx: u16,
+    start: usize,
+    end: usize,
+    simhash: u64,
+}
+
 fn compute_simhash_64(slice: &[u8]) -> u64 {
     let mut acc = [0i32; 64];
+    let step = if slice.len() > 65_536 {
+        (slice.len() / 16_384).max(4)
+    } else {
+        4
+    };
     let mut i = 0usize;
     while i + 4 <= slice.len() {
         let h = fnv1a_64(&slice[i..i + 4]);
@@ -1134,7 +1143,7 @@ fn compute_simhash_64(slice: &[u8]) -> u64 {
                 acc[bit] -= 1;
             }
         }
-        i += 4;
+        i += step;
     }
     let mut out = 0u64;
     for bit in 0..64 {
@@ -1146,108 +1155,61 @@ fn compute_simhash_64(slice: &[u8]) -> u64 {
 }
 
 fn reorder_pages_in_chunk(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
-    reorder_pages_in_chunk_with_window(raw, usize::MAX)
+    let (out, perm, _) = reorder_pages_in_chunk_zero_copy(raw);
+    (out, perm)
 }
 
-fn reorder_pages_in_chunk_gm(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>) {
-    reorder_pages_in_chunk_with_window(raw, GM_SIMHASH_WINDOW)
+fn reorder_pages_in_chunk_gm(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
+    reorder_pages_in_chunk_zero_copy(raw)
 }
 
-fn reorder_pages_in_chunk_with_window(raw: &[u8], neighbor_window: usize) -> (Vec<u8>, Option<Vec<u16>>) {
-    let mut pages: Vec<(usize, usize)> = Vec::new();
+fn reorder_pages_in_chunk_zero_copy(raw: &[u8]) -> (Vec<u8>, Option<Vec<u16>>, usize) {
+    let mut spans: Vec<PageSpan> = Vec::new();
     let mut cursor = 0usize;
     while let Some(p_start) = find_subslice(raw, b"<page>", cursor) {
         if let Some(p_end_rel) = find_subslice(raw, b"</page>", p_start + 6) {
             let p_end = p_end_rel + 7;
-            pages.push((p_start, p_end));
+            if spans.len() > u16::MAX as usize {
+                return (raw.to_vec(), None, spans.len() + 1);
+            }
+            let simhash = compute_simhash_64(&raw[p_start..p_end]);
+            spans.push(PageSpan {
+                orig_idx: spans.len() as u16,
+                start: p_start,
+                end: p_end,
+                simhash,
+            });
             cursor = p_end;
         } else {
             break;
         }
     }
 
-    if pages.len() < 2 || pages.len() > u16::MAX as usize {
-        return (raw.to_vec(), None);
+    let page_count = spans.len();
+    if page_count < 2 || page_count > u16::MAX as usize {
+        return (raw.to_vec(), None, page_count);
     }
 
-    let mut keyed: Vec<(u64, [u8; 8], usize, usize, usize)> = Vec::with_capacity(pages.len());
-    for (orig_idx, &(s, e)) in pages.iter().enumerate() {
-        let slice = &raw[s..e];
-        let simhash = compute_simhash_64(slice);
-        let cluster = simhash >> 48;
-        let mut title_prefix = [0u8; 8];
-        if let Some(ts) = find_subslice(slice, b"<title>", 0) {
-            if let Some(te) = find_subslice(slice, b"</title>", ts + 7) {
-                let t = &slice[ts + 7..te];
-                let n = t.len().min(8);
-                title_prefix[..n].copy_from_slice(&t[..n]);
-            }
-        }
-        keyed.push((cluster, title_prefix, orig_idx, s, e));
-    }
-
-    keyed.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-
-    // Bounded O(N * min(W, N)) greedy SimHash neighbor pass for --grandmaster.
-    if neighbor_window < keyed.len() && keyed.len() > 2 {
-        let n = keyed.len();
-        let mut used = vec![false; n];
-        let mut ordered = Vec::with_capacity(n);
-        let mut cur = 0usize;
-        used[0] = true;
-        ordered.push(keyed[0]);
-        for _ in 1..n {
-            let cur_h = ordered.last().unwrap().0;
-            let search_end = (cur + neighbor_window).min(n);
-            let mut best_idx: Option<usize> = None;
-            let mut best_dist = u64::MAX;
-            for cand in (cur + 1)..search_end {
-                if !used[cand] {
-                    let dist = (keyed[cand].0 ^ cur_h).count_ones() as u64;
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best_idx = Some(cand);
-                        if dist == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-            let next_idx = best_idx.unwrap_or_else(|| {
-                (cur + 1..n)
-                    .find(|&k| !used[k])
-                    .or_else(|| (0..n).find(|&k| !used[k]))
-                    .unwrap()
-            });
-            used[next_idx] = true;
-            ordered.push(keyed[next_idx]);
-            cur = next_idx;
-        }
-        keyed = ordered;
-    }
+    spans.sort_unstable_by_key(|p| p.simhash);
 
     let mut out = Vec::with_capacity(raw.len());
-    let mut perm = Vec::with_capacity(pages.len());
+    let mut perm = Vec::with_capacity(page_count);
     let mut prev_end = 0usize;
-    for &(_, _, orig_idx, s, e) in &keyed {
-        if s > prev_end {
-            out.extend_from_slice(&raw[prev_end..s]);
+    for span in &spans {
+        if span.start > prev_end {
+            out.extend_from_slice(&raw[prev_end..span.start]);
         }
-        out.extend_from_slice(&raw[s..e]);
-        perm.push(orig_idx as u16);
-        prev_end = e;
+        out.extend_from_slice(&raw[span.start..span.end]);
+        perm.push(span.orig_idx);
+        prev_end = span.end;
     }
     if prev_end < raw.len() {
         out.extend_from_slice(&raw[prev_end..]);
     }
     if out.len() != raw.len() {
-        return (raw.to_vec(), None);
+        return (raw.to_vec(), None, page_count);
     }
-    (out, Some(perm))
+    (out, Some(perm), page_count)
 }
 
 fn restore_pages_order(reordered: &[u8], perm: &[u16]) -> io::Result<Vec<u8>> {
@@ -1969,7 +1931,6 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
     Ok(out)
 }
 
-/// Weighted Frequency Count (WFC) + bijective zero-RLE used strictly in --grandmaster.
 fn wfc_rle0_encode(input: &[u8]) -> Vec<u16> {
     let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
     let mut weight: [u32; 256] = [0; 256];
@@ -2777,8 +2738,12 @@ fn compress_grandmaster_chunk(
     let crc = crc32(raw);
 
     let t1 = Instant::now();
-    let (reordered, perm) = reorder_pages_in_chunk_gm(raw);
-    eprintln!("[GM Step 1/4] Reordered pages in {:.2}s", t1.elapsed().as_secs_f64());
+    let (reordered, perm, page_count) = reorder_pages_in_chunk_gm(raw);
+    eprintln!(
+        "[GM Step 1/4] Reordered {} pages in {:.2}s",
+        page_count,
+        t1.elapsed().as_secs_f64()
+    );
 
     let t2 = Instant::now();
     let folded = apotheosis_fold(&reordered, apotheosis_hdr);
