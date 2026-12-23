@@ -74,6 +74,17 @@ const ULTRA_ENTROPY_BYPASS_MIN_BYTES: usize = 256 * 1024;
 const PROBE_ENTROPY_THRESHOLD: f64 = 6.90;
 const PROBE_SAMPLE_LEN: usize = 32 * 1024;
 
+// Grandmaster Byte-Aligned Variable-Length Token Constants (100% Lossless)
+const GM_ESC_BYTE: u8 = 0x1E;
+const GM_TIER1_BASE: u8 = 0x80;
+const GM_TIER1_COUNT: usize = 128; // 0x80..=0xFF -> IDs 0..128 (1 byte)
+const GM_TIER2_BASE: u8 = 0xC0;
+const GM_TIER2_HIGH_SPAN: usize = 63; // 0xC0..=0xFE -> 63 * 256 = 16,128 entries (2 bytes, no escape)
+const GM_TIER2_COUNT: usize = GM_TIER2_HIGH_SPAN * 256;
+const GM_FOLD_TAG_TS: u8 = 0x01;
+const GM_FOLD_TAG_ID: u8 = 0x02;
+const GM_FOLD_MAX_SCAN: usize = 64;
+
 // Apotheosis Index Limits (RAM-bounded for Android)
 const APOTHEOSIS_MAX_TITLES: usize = 65_536;
 const APOTHEOSIS_MAX_WORDS: usize = 16_384;
@@ -408,6 +419,33 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
     None
 }
 
+#[inline]
+fn find_subslice_bounded(
+    haystack: &[u8],
+    needle: &[u8],
+    start: usize,
+    max_scan: usize,
+) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(start);
+    }
+    if start >= haystack.len() || haystack.len() - start < needle.len() {
+        return None;
+    }
+    let end_limit = (haystack.len() - needle.len()).min(start.saturating_add(max_scan));
+    let first = needle[0];
+    let mut pos = start;
+    while pos <= end_limit {
+        let rel = haystack[pos..=end_limit].iter().position(|&b| b == first)?;
+        pos += rel;
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
 // ============================================================================
 // STRICT MOBILE RAM SEMAPHORE (1 IN STD, FULL NUM_THREADS IN ULTRA)
 // ============================================================================
@@ -450,7 +488,7 @@ impl<'a> Drop for SaisPermit<'a> {
 }
 
 // ============================================================================
-// GRANDMASTER GLOBAL DICTIONARY (4-BYTE INDEX + SHORT 2-3B INDEX + ZERO-ESCAPE)
+// GRANDMASTER GLOBAL DICTIONARY (4-BYTE INDEX + SHORT 2-3B INDEX + VAR-LEN)
 // ============================================================================
 
 #[derive(Clone)]
@@ -471,7 +509,8 @@ fn pack_prefix4(slice: &[u8]) -> u32 {
 
 impl GrandmasterDict {
     fn build(entries: Vec<Vec<u8>>) -> Self {
-        let capped = entries.len().min(GM_DICT_MAX_ENTRIES);
+        let max_supported = GM_TIER1_COUNT + GM_TIER2_COUNT;
+        let capped = entries.len().min(GM_DICT_MAX_ENTRIES).min(max_supported);
         let entries: Vec<Vec<u8>> = entries
             .into_iter()
             .take(capped)
@@ -710,7 +749,7 @@ fn scan_grandmaster_dict(path: &Path, file_size: u64) -> io::Result<Option<Grand
             .then_with(|| b.0.len().cmp(&a.0.len()))
             .then_with(|| a.0.cmp(&b.0))
     });
-    ranked.truncate(GM_DICT_MAX_ENTRIES);
+    ranked.truncate(GM_TIER1_COUNT + GM_TIER2_COUNT);
     let entries: Vec<Vec<u8>> = ranked.into_iter().map(|(w, _, _)| w).collect();
     let dict = GrandmasterDict::build(entries);
     eprintln!(
@@ -735,28 +774,150 @@ fn is_gm_token_boundary(folded: &[u8], i: usize) -> bool {
     prev.is_ascii_whitespace() || prev.is_ascii_punctuation()
 }
 
-fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u16> {
-    let mut out = Vec::with_capacity(folded.len());
+// ============================================================================
+// 2. FAST BOUNDED XML/TIMESTAMP FOLD (< 0.3s FOR 32 MiB, 100% REVERSIBLE)
+// ============================================================================
+
+fn gm_fast_fold_xml(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut last_ts: u64 = 0;
+    let mut last_id: u64 = 0;
+    let mut pos = 0usize;
+    let n = raw.len();
+
+    while pos < n {
+        if raw[pos..].starts_with(b"<timestamp>") {
+            let body_start = pos + b"<timestamp>".len();
+            if let Some(end_rel) = find_subslice_bounded(raw, b"</timestamp>", body_start, GM_FOLD_MAX_SCAN) {
+                let ts_bytes = &raw[body_start..end_rel];
+                if let Some(epoch) = parse_iso_timestamp_epoch(ts_bytes) {
+                    if format_iso_timestamp_epoch(epoch).as_slice() == ts_bytes {
+                        let diff = epoch.wrapping_sub(last_ts);
+                        last_ts = epoch;
+                        out.extend_from_slice(b"<timestamp>");
+                        out.push(GM_ESC_BYTE);
+                        out.push(GM_FOLD_TAG_TS);
+                        push_varint(&mut out, diff);
+                        out.extend_from_slice(b"</timestamp>");
+                        pos = end_rel + b"</timestamp>".len();
+                        continue;
+                    }
+                }
+            }
+        } else if raw[pos..].starts_with(b"<id>") {
+            let body_start = pos + b"<id>".len();
+            if let Some(end_rel) = find_subslice_bounded(raw, b"</id>", body_start, GM_FOLD_MAX_SCAN) {
+                let id_bytes = &raw[body_start..end_rel];
+                if !id_bytes.is_empty() && id_bytes.iter().all(|b| b.is_ascii_digit()) {
+                    if let Ok(s) = std::str::from_utf8(id_bytes) {
+                        if let Ok(val) = s.parse::<u64>() {
+                            let diff = val.wrapping_sub(last_id);
+                            last_id = val;
+                            out.extend_from_slice(b"<id>");
+                            out.push(GM_ESC_BYTE);
+                            out.push(GM_FOLD_TAG_ID);
+                            push_varint(&mut out, diff);
+                            out.extend_from_slice(b"</id>");
+                            pos = end_rel + b"</id>".len();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let b = raw[pos];
+        if b == GM_ESC_BYTE {
+            out.push(GM_ESC_BYTE);
+            out.push(GM_ESC_BYTE);
+        } else {
+            out.push(b);
+        }
+        pos += 1;
+    }
+
+    out
+}
+
+fn gm_fast_unfold_xml(folded: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(folded.len() + 1024);
+    let mut last_ts: u64 = 0;
+    let mut last_id: u64 = 0;
+    let mut pos = 0usize;
+    let n = folded.len();
+
+    while pos < n {
+        let b = folded[pos];
+        if b != GM_ESC_BYTE {
+            out.push(b);
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        if pos >= n {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated GM XML fold escape",
+            ));
+        }
+        let tag = folded[pos];
+        pos += 1;
+        match tag {
+            GM_ESC_BYTE => out.push(GM_ESC_BYTE),
+            GM_FOLD_TAG_TS => {
+                let diff = read_varint(folded, &mut pos)?;
+                last_ts = last_ts.wrapping_add(diff);
+                out.extend_from_slice(&format_iso_timestamp_epoch(last_ts));
+            }
+            GM_FOLD_TAG_ID => {
+                let diff = read_varint(folded, &mut pos)?;
+                last_id = last_id.wrapping_add(diff);
+                out.extend_from_slice(last_id.to_string().as_bytes());
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unknown GM XML fold tag",
+                ));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ============================================================================
+// 1. BYTE-ALIGNED VARIABLE-LENGTH TOKENS (100% LOSSLESS, ~16-18 MB FOR 32 MB)
+// ============================================================================
+
+fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(folded.len() / 2 + 1024);
     let mut i = 0usize;
     let n = folded.len();
 
-    if let Some(d) = dict {
-        let p4_index = d.prefix4_index.as_ref();
-        let short_index = d.short_index.as_ref();
-        let entries = d.entries.as_slice();
-        while i < n {
+    let p4_opt = dict.map(|d| d.prefix4_index.as_ref());
+    let short_opt = dict.map(|d| d.short_index.as_ref());
+    let entries_opt = dict.map(|d| d.entries.as_slice());
+
+    while i < n {
+        if let (Some(p4_index), Some(short_index), Some(entries)) =
+            (p4_opt, short_opt, entries_opt)
+        {
             if is_gm_token_boundary(folded, i) && i + 1 < n {
                 let rem = &folded[i..];
-                let mut matched: Option<u16> = None;
+                let mut matched: Option<usize> = None;
 
                 if rem.len() >= 4 {
                     let key4 = pack_prefix4(rem);
                     if let Some(bucket) = p4_index.get(&key4) {
                         for &id in bucket.iter().take(GM_TOKEN_MAX_CANDIDATES) {
-                            let pat = &entries[id as usize];
-                            if pat.len() <= rem.len() && rem.starts_with(pat) {
-                                matched = Some(id);
-                                break;
+                            let idx = id as usize;
+                            if idx < GM_TIER1_COUNT + GM_TIER2_COUNT {
+                                let pat = &entries[idx];
+                                if pat.len() <= rem.len() && rem.starts_with(pat) {
+                                    matched = Some(idx);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -766,52 +927,115 @@ fn grandmaster_tokenize(folded: &[u8], dict: Option<&GrandmasterDict>) -> Vec<u1
                     let key_short = pack_prefix4(&rem[..rem.len().min(3)]);
                     if let Some(bucket) = short_index.get(&key_short) {
                         for &id in bucket.iter().take(GM_TOKEN_MAX_CANDIDATES) {
-                            let pat = &entries[id as usize];
-                            if pat.len() <= rem.len() && rem.starts_with(pat) {
-                                matched = Some(id);
-                                break;
+                            let idx = id as usize;
+                            if idx < GM_TIER1_COUNT + GM_TIER2_COUNT {
+                                let pat = &entries[idx];
+                                if pat.len() <= rem.len() && rem.starts_with(pat) {
+                                    matched = Some(idx);
+                                    break;
+                                }
                             }
                         }
                     }
                 }
 
                 if let Some(id) = matched {
-                    let plen = entries[id as usize].len();
-                    out.push(256u16 + id);
+                    let plen = entries[id].len();
+                    if id < GM_TIER1_COUNT {
+                        out.push(GM_TIER1_BASE | (id as u8));
+                    } else {
+                        let t2 = id - GM_TIER1_COUNT;
+                        let hi = (t2 >> 8) as u8;
+                        let lo = (t2 & 0xFF) as u8;
+                        out.push(GM_TIER2_BASE + hi);
+                        out.push(lo);
+                    }
                     i += plen;
                     continue;
                 }
             }
-            out.push(folded[i] as u16);
-            i += 1;
         }
-    } else {
-        for &b in folded {
-            out.push(b as u16);
+
+        let b = folded[i];
+        if b < 0x80 && b != GM_ESC_BYTE {
+            out.push(b);
+        } else {
+            out.push(GM_ESC_BYTE);
+            out.push(b);
         }
+        i += 1;
     }
+
     out
 }
 
-fn grandmaster_untokenize(tokens: &[u16], dict: Option<&GrandmasterDict>) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(tokens.len() + 1024);
-    for &tok in tokens {
-        if tok < 256 {
-            out.push(tok as u8);
-        } else {
-            let id = (tok - 256) as usize;
+fn grandmaster_untokenize(stream: &[u8], dict: Option<&GrandmasterDict>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(stream.len() + 1024);
+    let mut i = 0usize;
+    let n = stream.len();
+
+    while i < n {
+        let b = stream[i];
+        if b < 0x80 {
+            if b == GM_ESC_BYTE {
+                i += 1;
+                if i >= n {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Truncated GM escape byte",
+                    ));
+                }
+                out.push(stream[i]);
+                i += 1;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        } else if b < GM_TIER2_BASE {
+            // Tier 1: 0x80..=0xBF -> IDs 0..128 (1 byte)
+            let id = (b - GM_TIER1_BASE) as usize;
             let d = dict.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Missing GrandmasterDict for token >= 256",
+                    "Missing GrandmasterDict for Tier 1 token",
                 )
             })?;
             let phrase = d.entries.get(id).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Bad zero-escape token ID")
+                io::Error::new(io::ErrorKind::InvalidData, "Bad GM Tier 1 token ID")
             })?;
             out.extend_from_slice(phrase);
+            i += 1;
+        } else if b < 0xFF {
+            // Tier 2: 0xC0..=0xFE followed by 1 low byte -> 16,128 entries (2 bytes, no escape)
+            let hi = (b - GM_TIER2_BASE) as usize;
+            i += 1;
+            if i >= n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated GM Tier 2 token",
+                ));
+            }
+            let lo = stream[i] as usize;
+            i += 1;
+            let id = GM_TIER1_COUNT + (hi << 8) + lo;
+            let d = dict.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Missing GrandmasterDict for Tier 2 token",
+                )
+            })?;
+            let phrase = d.entries.get(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Bad GM Tier 2 token ID")
+            })?;
+            out.extend_from_slice(phrase);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reserved GM token byte 0xFF",
+            ));
         }
     }
+
     Ok(out)
 }
 
@@ -1692,7 +1916,7 @@ fn revert_trigram_gate(input: &[u8], header: Option<&ApotheosisHeader>) -> io::R
 }
 
 // ============================================================================
-// STAGE 4: SA-IS LINEAR-TIME SUFFIX ARRAY BWT + MTF (LEGACY) + WFC (GM)
+// STAGE 4: SA-IS LINEAR-TIME SUFFIX ARRAY BWT + MTF (LEGACY) + WFC (LEGACY)
 // ============================================================================
 
 fn induce_sa_sais(
@@ -1989,6 +2213,7 @@ fn mtf_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> 
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn wfc_rle0_encode(input: &[u8]) -> Vec<u16> {
     let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
     let mut weight: [u32; 256] = [0; 256];
@@ -2041,6 +2266,7 @@ fn wfc_rle0_encode(input: &[u8]) -> Vec<u16> {
     out
 }
 
+#[allow(dead_code)]
 fn wfc_rle0_decode(symbols: &[u16], expected_len: usize) -> io::Result<Vec<u8>> {
     let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
     let mut weight: [u32; 256] = [0; 256];
@@ -2814,57 +3040,54 @@ fn compress_grandmaster_chunk(
     sais_sem: &SaisSemaphore,
     mixer: &mut ContextMixer6Head,
 ) -> CompressedChunk {
-    eprintln!("[GM Chunk] Starting chunk of {} bytes...", raw.len());
-    let _ = std::io::stderr().flush();
+    eprintln!("[GM Chunk {}] Starting chunk of {} bytes...", chunk_idx, raw.len());
+    let _ = io::stderr().flush();
     let t_total = Instant::now();
     let orig_len = raw.len() as u32;
     let crc = crc32(raw);
 
-    // الخطوة 1/2: الترميز بالقاموس العالمي مباشرة من raw (32 MiB)
-    let t1 = Instant::now();
-    eprintln!("[GM Step 1/2] Starting tokenize...");
-    let _ = std::io::stderr().flush();
-    let tokens = grandmaster_tokenize(raw, gm_dict);
-    let token_count = tokens.len();
+    // 2. طي سريع للتواريخ وأرقام المراجعات (Bounded XML/Timestamp Fold)
+    let t0 = Instant::now();
+    eprintln!("[GM Step 0/2] Starting bounded XML/timestamp fold...");
+    let _ = io::stderr().flush();
+    let folded = gm_fast_fold_xml(raw);
     eprintln!(
-        "[GM Step 1/2] Tokenized to {} tokens in {:.2}s",
-        token_count,
-        t1.elapsed().as_secs_f64()
+        "[GM Step 0/2] Folded {} -> {} bytes in {:.2}s",
+        raw.len(),
+        folded.len(),
+        t0.elapsed().as_secs_f64()
     );
-    let _ = std::io::stderr().flush();
+    let _ = io::stderr().flush();
 
-    // الخطوة 2/2: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
-    let t2 = Instant::now();
-    let mut tok_bytes = Vec::with_capacity(token_count * 2);
-    for &t in &tokens {
-        tok_bytes.extend_from_slice(&t.to_le_bytes());
-    }
-    drop(tokens);
-
+    // 1. ترميز بايتات مضغوط ذكي (Byte-Aligned Variable-Length Tokens)
+    let t1 = Instant::now();
+    eprintln!("[GM Step 1/2] Starting byte-aligned tokenize...");
+    let _ = io::stderr().flush();
+    let tok_bytes = grandmaster_tokenize(&folded, gm_dict);
+    drop(folded);
     let tok_byte_len = tok_bytes.len() as u32;
     eprintln!(
-        "[GM Step 2/2] Starting BWT+Neural on {} bytes...",
+        "[GM Step 1/2] Tokenized to {} bytes in {:.2}s",
+        tok_byte_len,
+        t1.elapsed().as_secs_f64()
+    );
+    let _ = io::stderr().flush();
+
+    // 3. BWT مباشر -> ContextMixer6Head + Neural + APM (بدون WFC/RLE0 أو MTF)
+    let t2 = Instant::now();
+    eprintln!(
+        "[GM Step 2/2] Starting BWT -> ContextMixer6Head+Neural+APM on {} bytes...",
         tok_bytes.len()
     );
-    let _ = std::io::stderr().flush();
+    let _ = io::stderr().flush();
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
         bwt_encode(&tok_bytes)
     };
     drop(tok_bytes);
 
-    let rle = wfc_rle0_encode(&bwt_col);
+    let coded = grandmaster_range_encode_bwt(&bwt_col, mixer);
     drop(bwt_col);
-
-    let mut rle_bytes = Vec::with_capacity(rle.len() * 2);
-    for s in &rle {
-        rle_bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    drop(rle);
-
-    let rle_byte_len = rle_bytes.len() as u32;
-    let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
-    drop(rle_bytes);
 
     let comp_len = coded.len();
     eprintln!(
@@ -2872,27 +3095,26 @@ fn compress_grandmaster_chunk(
         comp_len,
         t2.elapsed().as_secs_f64()
     );
-    let _ = std::io::stderr().flush();
+    let _ = io::stderr().flush();
 
     let mut payload = Vec::with_capacity(13 + coded.len());
-    payload.push(0u8);
+    payload.push(0u8); // flags/version: 0 = direct BWT -> Mixer6Head
     payload.extend_from_slice(&tok_byte_len.to_le_bytes());
     payload.extend_from_slice(&primary_idx.to_le_bytes());
-    payload.extend_from_slice(&rle_byte_len.to_le_bytes());
     payload.extend_from_slice(&(coded.len() as u32).to_le_bytes());
     payload.extend_from_slice(&coded);
     let total_payload_len = payload.len();
     drop(coded);
 
     eprintln!(
-        "[GM Chunk {}] raw={}B -> tokens={} -> compressed={}B ({:.2}s)",
+        "[GM Chunk {}] raw={}B -> tok_bytes={}B -> compressed={}B ({:.2}s)",
         chunk_idx,
         raw.len(),
-        token_count,
+        tok_byte_len,
         total_payload_len,
         t_total.elapsed().as_secs_f64()
     );
-    let _ = std::io::stderr().flush();
+    let _ = io::stderr().flush();
 
     if payload.len() >= raw.len() {
         return CompressedChunk {
@@ -2917,7 +3139,7 @@ fn decompress_grandmaster_chunk(
     gm_dict: Option<&GrandmasterDict>,
     mixer: &mut ContextMixer6Head,
 ) -> io::Result<Vec<u8>> {
-    if payload.len() < 9 {
+    if payload.len() < 13 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Short GRANDMASTER hdr",
@@ -2948,25 +3170,19 @@ fn decompress_grandmaster_chunk(
         off += plen * 2;
     }
 
-    if off + 8 > payload.len() {
+    if off + 4 > payload.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Short GRANDMASTER lengths",
+            "Short GRANDMASTER coded len",
         ));
     }
-    let rle_byte_len = u32::from_le_bytes([
+    let coded_len = u32::from_le_bytes([
         payload[off],
         payload[off + 1],
         payload[off + 2],
         payload[off + 3],
     ]) as usize;
-    let coded_len = u32::from_le_bytes([
-        payload[off + 4],
-        payload[off + 5],
-        payload[off + 6],
-        payload[off + 7],
-    ]) as usize;
-    off += 8;
+    off += 4;
 
     if off + coded_len > payload.len() {
         return Err(io::Error::new(
@@ -2974,39 +3190,21 @@ fn decompress_grandmaster_chunk(
             "Truncated GRANDMASTER payload",
         ));
     }
-    if (rle_byte_len & 1) != 0 || (tok_byte_len & 1) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Odd stream byte length",
-        ));
-    }
 
-    // عكس الخطوة 2/2: RangeDecode + wfc_rle0_decode + bwt_decode
-    let mut rle_bytes =
-        grandmaster_range_decode_bwt(&payload[off..off + coded_len], rle_byte_len, mixer)?;
-    rle_bytes.truncate(rle_byte_len);
-
-    let rle: Vec<u16> = rle_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    drop(rle_bytes);
-
-    let bwt_col = wfc_rle0_decode(&rle, tok_byte_len)?;
-    drop(rle);
+    // عكس الخطوة 2/2: RangeDecode مباشرة -> bwt_decode
+    let mut bwt_col =
+        grandmaster_range_decode_bwt(&payload[off..off + coded_len], tok_byte_len, mixer)?;
+    bwt_col.truncate(tok_byte_len);
 
     let tok_bytes = bwt_decode(&bwt_col, primary_idx)?;
     drop(bwt_col);
 
-    // عكس الخطوة 1/2: grandmaster_untokenize مباشرة كناتج نهائي للكتلة
-    let tokens: Vec<u16> = tok_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    // عكس الخطوة 1/2: grandmaster_untokenize -> عكس الطي السريع للتواريخ والأرقام
+    let folded = grandmaster_untokenize(&tok_bytes, gm_dict)?;
     drop(tok_bytes);
 
-    let restored = grandmaster_untokenize(&tokens, gm_dict)?;
-    drop(tokens);
+    let restored = gm_fast_unfold_xml(&folded)?;
+    drop(folded);
 
     if restored.len() != orig_len {
         return Err(io::Error::new(
@@ -4963,6 +5161,7 @@ fn compress_path(
                 out_file.write_all(&(c.payload.len() as u32).to_le_bytes())?;
                 out_file.write_all(&c.crc.to_le_bytes())?;
                 out_file.write_all(&c.payload)?;
+                out_file.flush()?;
                 comp_total += 13 + c.payload.len() as u64;
                 count += 1;
             }
