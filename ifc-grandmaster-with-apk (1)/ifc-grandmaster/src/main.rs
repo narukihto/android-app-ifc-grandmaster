@@ -52,7 +52,7 @@ const GRANDMASTER_MODE_BIT: u8 = 0x10;
 // Chunking & RAM Caps (strict mobile heap budget)
 const CHUNK_SIZE_STD: usize = 8 * 1024 * 1024;
 const CHUNK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
-const CHUNK_SIZE_GRANDMASTER: usize = 64 * 1024 * 1024;
+const CHUNK_SIZE_GRANDMASTER: usize = 32 * 1024 * 1024;
 const BWT_BLOCK_SIZE_STD: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const BWT_BLOCK_SIZE_ULTRA: usize = 32 * 1024 * 1024;
@@ -2828,7 +2828,7 @@ fn compress_grandmaster_chunk(
         page_count,
         t1.elapsed().as_secs_f64()
     );
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
 
     // الخطوة 2/3: الترميز بالقاموس العالمي (32,768 عبارة) وتحرير reordered فوراً
     let t2 = Instant::now();
@@ -2840,7 +2840,7 @@ fn compress_grandmaster_chunk(
         token_count,
         t2.elapsed().as_secs_f64()
     );
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
 
     // الخطوة 3/3: BWT + WFC-RLE0 + ContextMixer6Head (RangeEncoder64) مع تحرير فوري لكل مصفوفة
     let t3 = Instant::now();
@@ -2853,7 +2853,7 @@ fn compress_grandmaster_chunk(
     let tok_byte_len = tok_bytes.len() as u32;
     let t_bwt = Instant::now();
     eprintln!("[GM Step 3a] Starting BWT on {} bytes...", tok_bytes.len());
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
     let (bwt_col, primary_idx) = {
         let _permit = sais_sem.acquire();
         bwt_encode(&tok_bytes)
@@ -2874,7 +2874,7 @@ fn compress_grandmaster_chunk(
         "[GM Step 3b] BWT finished in {:.2}s. Starting Neural+Range encoding...",
         t_bwt.elapsed().as_secs_f64()
     );
-    let _ = io::stderr().flush();
+    let _ = std::io::stderr().flush();
     let coded = grandmaster_range_encode_bwt(&rle_bytes, mixer);
     drop(rle_bytes);
 
