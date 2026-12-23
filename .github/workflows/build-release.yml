@@ -1,4 +1,4 @@
-name: Hutter Prize Official enwik9 Benchmark (IFC Grandmaster)
+name: Hutter Prize Official enwik9 Grandmaster Challenge
 
 on:
   push:
@@ -13,8 +13,8 @@ env:
   PROJECT_DIR: "ifc-grandmaster-with-apk (1)/ifc-grandmaster"
 
 jobs:
-  benchmark-enwik9:
-    name: Hutter Prize Official enwik9 Benchmark (1 GB - Ultra Single Thread)
+  benchmark-enwik9-grandmaster:
+    name: Hutter Prize Official enwik9 (--grandmaster)
     runs-on: ubuntu-latest
     timeout-minutes: 360
     defaults:
@@ -47,10 +47,10 @@ jobs:
           unzip -o /tmp/hutter/enwik9.zip -d /tmp/hutter
           ls -lh /tmp/hutter/enwik9
 
-      - name: Run IFC Grandmaster (--ultra --threads 1) with Live Monitor
+      - name: Run IFC Grandmaster (--grandmaster --threads 1) with Live Monitor
         run: |
           START_TIME=$(date +%s)
-          nice -n 10 ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --threads 1 --ultra &
+          nice -n 10 ./target/release/ifc c /tmp/hutter/enwik9 /tmp/hutter/enwik9.ifc --grandmaster --threads 1 &
           PID=$!
           while kill -0 $PID 2>/dev/null; do
             sleep 120
@@ -75,7 +75,7 @@ jobs:
       - name: Upload Compressed enwik9.ifc Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: enwik9-compressed-ifc
+          name: enwik9-grandmaster-ifc
           path: /tmp/hutter/enwik9.ifc
           retention-days: 7
 
